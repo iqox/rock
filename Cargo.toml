@@ -6,13 +6,18 @@ license = "MIT"
 description = "Authoritative Minecraft: Bedrock Edition server crafted in pure Sans-I/O Rust"
 
 [dependencies]
+aes = "0.8"
 base64 = "0.22"
 bytes = "1"
-p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+ctr = "0.9"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+p384 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 slab = "0.4"
+snap = "1"
 str0m = { version = "0.24", default-features = false, features = ["rust-crypto"] }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

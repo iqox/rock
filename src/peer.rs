@@ -455,7 +455,6 @@ pub enum PeerEvent {
     Datagram { bytes: Bytes, now_ms: u64 },
     Ack { bytes: Bytes, now_ms: u64 },
     Nack { bytes: Bytes, now_ms: u64 },
-    #[cfg(test)]
     SendGameBatch { bytes: Bytes, now_ms: u64 },
     Tick { now_ms: u64 },
 }
@@ -498,7 +497,6 @@ impl PeerSlot {
     pub fn step(&mut self, event: PeerEvent, scratch: &mut BytesMut, out: &mut Vec<PeerAction>) {
         match event {
             PeerEvent::Tick { now_ms } => self.on_tick(now_ms, scratch, out),
-            #[cfg(test)]
             PeerEvent::SendGameBatch { bytes, now_ms } => {
                 if let Self::Connected(peer) = self {
                     peer.reliability.queue_reliable(bytes, peer.mtu);

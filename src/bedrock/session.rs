@@ -1,0 +1,531 @@
+use std::collections::HashSet;
+
+use bytes::{Bytes, BytesMut};
+
+use crate::bedrock::auth::{PlayerIdentity, decode_login_request};
+use crate::bedrock::batch::{decode_batch, encode_batch};
+use crate::bedrock::cipher::{ServerHandshake, SessionCipher};
+use crate::bedrock::packet::{
+    self, ClientPacket, INPUT_FLAG_START_FLYING, INPUT_FLAG_STOP_FLYING, PACK_ALL_DOWNLOADED,
+    PACK_COMPLETED, PACK_REFUSED, PACK_SEND_PACKS, PLAY_STATUS_LOGIN_SUCCESS,
+    PLAY_STATUS_PLAYER_SPAWN,
+};
+use crate::bedrock::{BatchFraming, PROTOCOL_VERSION};
+use crate::engine::TransportKind;
+
+const DEFAULT_SPAWN_POS: [f32; 3] = [0.5, 5.0, 0.5];
+const MAX_CHUNK_RADIUS: i32 = 16;
+
+pub struct AwaitingSettings;
+pub struct AwaitingLogin;
+pub struct AwaitingHandshake {
+    identity: PlayerIdentity,
+}
+pub struct AwaitingPacks {
+    identity: PlayerIdentity,
+}
+pub struct Spawning {
+    identity: PlayerIdentity,
+}
+pub struct Playing {
+    identity: PlayerIdentity,
+    position: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    flying: bool,
+    radius: i32,
+    sent_chunks: HashSet<(i32, i32)>,
+}
+
+pub enum SessionPhase {
+    AwaitingSettings(AwaitingSettings),
+    AwaitingLogin(AwaitingLogin),
+    AwaitingHandshake(AwaitingHandshake),
+    AwaitingPacks(AwaitingPacks),
+    Spawning(Spawning),
+    Playing(Playing),
+}
+
+#[derive(Eq, PartialEq, Debug)]
+pub enum SessionAction {
+    SendBatch(Bytes),
+    Spawned {
+        entity_id: i64,
+        name: String,
+        xuid: String,
+        uuid: [u8; 16],
+        playfab_id: String,
+    },
+    Chat { sender: String, message: String },
+    Disconnect(&'static str),
+}
+
+pub struct BedrockSession {
+    entity_id: i64,
+    transport: TransportKind,
+    world_name: String,
+    gamemode: i32,
+    framing: BatchFraming,
+    cipher: Option<SessionCipher>,
+    phase: SessionPhase,
+    pkt_scratch: BytesMut,
+    batch_scratch: BytesMut,
+    inbound_scratch: Vec<Bytes>,
+}
+
+impl BedrockSession {
+    #[must_use]
+    pub fn new(
+        entity_id: i64,
+        transport: TransportKind,
+        world_name: String,
+        gamemode: i32,
+    ) -> Self {
+        Self {
+            entity_id,
+            transport,
+            world_name,
+            gamemode,
+            framing: BatchFraming {
+                prefix_0xfe: transport == TransportKind::RakNet,
+                compressed: false,
+            },
+            cipher: None,
+            phase: SessionPhase::AwaitingSettings(AwaitingSettings),
+            pkt_scratch: BytesMut::with_capacity(4096),
+            batch_scratch: BytesMut::with_capacity(4096),
+            inbound_scratch: Vec::with_capacity(8),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_playing(&self) -> bool {
+        matches!(self.phase, SessionPhase::Playing(_))
+    }
+
+    pub fn feed_batch(&mut self, raw: &[u8], out: &mut Vec<SessionAction>) {
+        self.inbound_scratch.clear();
+        let mut packets = std::mem::take(&mut self.inbound_scratch);
+        let decoded = decode_batch(raw, self.framing, self.cipher.as_mut(), &mut packets);
+        if decoded.is_err() {
+            self.inbound_scratch = packets;
+            out.push(SessionAction::Disconnect("malformed bedrock batch"));
+            return;
+        }
+
+        for pkt_bytes in &packets {
+            match packet::decode_client_packet(pkt_bytes) {
+                Ok(pkt) => self.handle_packet(pkt, out),
+                Err(_) => {
+                    self.inbound_scratch = packets;
+                    out.push(SessionAction::Disconnect("malformed bedrock packet"));
+                    return;
+                }
+            }
+            if out.iter().any(|a| matches!(a, SessionAction::Disconnect(_))) {
+                self.inbound_scratch = packets;
+                return;
+            }
+        }
+        self.inbound_scratch = packets;
+    }
+
+    pub fn send_chat(&mut self, msg: &str, out: &mut Vec<SessionAction>) {
+        packet::encode_text_raw(msg, &mut self.pkt_scratch);
+        let pkt = self.pkt_scratch.split().freeze();
+        self.emit_packets(&[pkt], out);
+    }
+
+    fn handle_packet(&mut self, pkt: ClientPacket, out: &mut Vec<SessionAction>) {
+        match (&mut self.phase, pkt) {
+            (SessionPhase::AwaitingSettings(_), ClientPacket::RequestNetworkSettings { protocol }) => {
+                if protocol != PROTOCOL_VERSION {
+                    packet::encode_disconnect(0, "Unsupported Minecraft version", &mut self.pkt_scratch);
+                    let pkt = self.pkt_scratch.split().freeze();
+                    self.emit_packets(&[pkt], out);
+                    out.push(SessionAction::Disconnect("incompatible bedrock protocol"));
+                    return;
+                }
+                packet::encode_network_settings(0, &mut self.pkt_scratch);
+                let settings = self.pkt_scratch.split().freeze();
+                self.emit_packets(&[settings], out);
+                // Compression applies to every batch AFTER NetworkSettings leaves the wire.
+                self.framing.compressed = true;
+                self.phase = SessionPhase::AwaitingLogin(AwaitingLogin);
+            }
+            (SessionPhase::AwaitingLogin(_), ClientPacket::Login { protocol, payload }) => {
+                if protocol != PROTOCOL_VERSION {
+                    packet::encode_disconnect(0, "Unsupported Minecraft version", &mut self.pkt_scratch);
+                    let pkt = self.pkt_scratch.split().freeze();
+                    self.emit_packets(&[pkt], out);
+                    out.push(SessionAction::Disconnect("incompatible login protocol"));
+                    return;
+                }
+                let Ok(identity) = decode_login_request(&payload) else {
+                    packet::encode_disconnect(0, "Invalid login token", &mut self.pkt_scratch);
+                    let pkt = self.pkt_scratch.split().freeze();
+                    self.emit_packets(&[pkt], out);
+                    out.push(SessionAction::Disconnect("invalid login token"));
+                    return;
+                };
+
+                if self.transport == TransportKind::RakNet
+                    && let Some(client_pub) = &identity.client_key
+                {
+                    let hs = ServerHandshake::generate();
+                    if let Ok(jwt) = hs.sign_handshake_jwt() {
+                        packet::encode_server_handshake(&jwt, &mut self.pkt_scratch);
+                        let hs_pkt = self.pkt_scratch.split().freeze();
+                        self.emit_packets(&[hs_pkt], out);
+                        self.cipher = Some(hs.derive_cipher(client_pub));
+                        self.phase = SessionPhase::AwaitingHandshake(AwaitingHandshake { identity });
+                        return;
+                    }
+                }
+
+                self.send_login_success_and_packs(out);
+                self.phase = SessionPhase::AwaitingPacks(AwaitingPacks { identity });
+            }
+            (SessionPhase::AwaitingHandshake(_), ClientPacket::ClientToServerHandshake) => {
+                let SessionPhase::AwaitingHandshake(taken) = std::mem::replace(
+                    &mut self.phase,
+                    SessionPhase::AwaitingSettings(AwaitingSettings),
+                ) else {
+                    return;
+                };
+                self.send_login_success_and_packs(out);
+                self.phase = SessionPhase::AwaitingPacks(AwaitingPacks {
+                    identity: taken.identity,
+                });
+            }
+            (
+                SessionPhase::AwaitingPacks(_),
+                ClientPacket::ResourcePackClientResponse { status },
+            ) => match status {
+                PACK_REFUSED => out.push(SessionAction::Disconnect("resource packs refused")),
+                PACK_SEND_PACKS | PACK_ALL_DOWNLOADED => {
+                    packet::encode_resource_pack_stack(&mut self.pkt_scratch);
+                    let stack = self.pkt_scratch.split().freeze();
+                    self.emit_packets(&[stack], out);
+                }
+                PACK_COMPLETED => {
+                    let SessionPhase::AwaitingPacks(taken) = std::mem::replace(
+                        &mut self.phase,
+                        SessionPhase::AwaitingSettings(AwaitingSettings),
+                    ) else {
+                        return;
+                    };
+                    self.send_start_game_sequence(&taken.identity, out);
+                    self.phase = SessionPhase::Spawning(Spawning {
+                        identity: taken.identity,
+                    });
+                }
+                _ => {}
+            },
+            (SessionPhase::Spawning(_), ClientPacket::RequestChunkRadius { radius }) => {
+                let clamped = radius.clamp(2, MAX_CHUNK_RADIUS);
+                let SessionPhase::Spawning(taken) = std::mem::replace(
+                    &mut self.phase,
+                    SessionPhase::AwaitingSettings(AwaitingSettings),
+                ) else {
+                    return;
+                };
+                let mut sent_chunks = HashSet::new();
+                self.send_chunk_radius_and_chunks(
+                    DEFAULT_SPAWN_POS,
+                    clamped,
+                    &mut sent_chunks,
+                    out,
+                );
+
+                packet::encode_play_status(PLAY_STATUS_PLAYER_SPAWN, &mut self.pkt_scratch);
+                let spawn = self.pkt_scratch.split().freeze();
+                self.emit_packets(&[spawn], out);
+
+                let name = taken.identity.display_name.clone();
+                let xuid = taken.identity.xuid.clone();
+                let uuid = taken.identity.uuid;
+                let playfab_id = taken.identity.playfab_id.clone();
+                self.phase = SessionPhase::Playing(Playing {
+                    identity: taken.identity,
+                    position: DEFAULT_SPAWN_POS,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    flying: false,
+                    radius: clamped,
+                    sent_chunks,
+                });
+                out.push(SessionAction::Spawned {
+                    entity_id: self.entity_id,
+                    name,
+                    xuid,
+                    uuid,
+                    playfab_id,
+                });
+            }
+            (SessionPhase::Playing(p), ClientPacket::RequestChunkRadius { radius }) => {
+                let clamped = radius.clamp(2, MAX_CHUNK_RADIUS);
+                p.radius = clamped;
+                let pos = p.position;
+                let mut sent = std::mem::take(&mut p.sent_chunks);
+                self.send_chunk_radius_and_chunks(pos, clamped, &mut sent, out);
+                if let SessionPhase::Playing(p2) = &mut self.phase {
+                    p2.sent_chunks = sent;
+                }
+            }
+            (
+                SessionPhase::Playing(p),
+                ClientPacket::PlayerAuthInput {
+                    pitch,
+                    yaw,
+                    position,
+                    input_flags,
+                },
+            ) => {
+                p.position = [position[0], position[1] - 1.62, position[2]];
+                p.yaw = yaw;
+                p.pitch = pitch;
+                let mut flying_changed = false;
+                if input_flags.contains(&INPUT_FLAG_START_FLYING) && !p.flying {
+                    p.flying = true;
+                    flying_changed = true;
+                } else if input_flags.contains(&INPUT_FLAG_STOP_FLYING) && p.flying {
+                    p.flying = false;
+                    flying_changed = true;
+                }
+                if flying_changed {
+                    let flying = p.flying;
+                    packet::encode_abilities(self.entity_id, self.gamemode, flying, &mut self.pkt_scratch);
+                    let ab = self.pkt_scratch.split().freeze();
+                    self.emit_packets(&[ab], out);
+                }
+            }
+            (SessionPhase::Playing(p), ClientPacket::TextChat { message }) => {
+                let clean = message.trim();
+                if !clean.is_empty() {
+                    out.push(SessionAction::Chat {
+                        sender: p.identity.display_name.clone(),
+                        message: clean.to_owned(),
+                    });
+                }
+            }
+            (SessionPhase::Playing(_), ClientPacket::SetLocalPlayerAsInitialised)
+            | (_, ClientPacket::Ignored) => {}
+            _ => {}
+        }
+    }
+
+    fn send_login_success_and_packs(&mut self, out: &mut Vec<SessionAction>) {
+        packet::encode_play_status(PLAY_STATUS_LOGIN_SUCCESS, &mut self.pkt_scratch);
+        let ok = self.pkt_scratch.split().freeze();
+        packet::encode_resource_packs_info(&mut self.pkt_scratch);
+        let packs = self.pkt_scratch.split().freeze();
+        self.emit_packets(&[ok, packs], out);
+    }
+
+    fn send_start_game_sequence(
+        &mut self,
+        identity: &PlayerIdentity,
+        out: &mut Vec<SessionAction>,
+    ) {
+        let mut pkts = Vec::with_capacity(9);
+        if packet::encode_jigsaw_structure_data(&mut self.pkt_scratch).is_ok() {
+            pkts.push(self.pkt_scratch.split().freeze());
+        }
+        packet::encode_voxel_shapes(&mut self.pkt_scratch);
+        pkts.push(self.pkt_scratch.split().freeze());
+
+        if packet::encode_start_game(
+            self.entity_id,
+            self.gamemode,
+            &self.world_name,
+            &mut self.pkt_scratch,
+        )
+        .is_ok()
+        {
+            pkts.push(self.pkt_scratch.split().freeze());
+        }
+        packet::encode_empty_item_registry(&mut self.pkt_scratch);
+        pkts.push(self.pkt_scratch.split().freeze());
+        packet::encode_empty_biome_definitions(&mut self.pkt_scratch);
+        pkts.push(self.pkt_scratch.split().freeze());
+        packet::encode_empty_creative_content(&mut self.pkt_scratch);
+        pkts.push(self.pkt_scratch.split().freeze());
+        packet::encode_player_actor_data(
+            self.entity_id as u64,
+            &identity.display_name,
+            &mut self.pkt_scratch,
+        );
+        pkts.push(self.pkt_scratch.split().freeze());
+        packet::encode_default_attributes(self.entity_id as u64, &mut self.pkt_scratch);
+        pkts.push(self.pkt_scratch.split().freeze());
+        packet::encode_abilities(self.entity_id, self.gamemode, false, &mut self.pkt_scratch);
+        pkts.push(self.pkt_scratch.split().freeze());
+
+        self.emit_packets(&pkts, out);
+    }
+
+    fn send_chunk_radius_and_chunks(
+        &mut self,
+        pos: [f32; 3],
+        radius: i32,
+        sent: &mut HashSet<(i32, i32)>,
+        out: &mut Vec<SessionAction>,
+    ) {
+        let center_x = (pos[0].floor() as i32).div_euclid(16);
+        let center_z = (pos[2].floor() as i32).div_euclid(16);
+
+        packet::encode_chunk_radius_updated(radius, &mut self.pkt_scratch);
+        let cr = self.pkt_scratch.split().freeze();
+        packet::encode_network_chunk_publisher_update(
+            [pos[0] as i32, pos[1] as i32, pos[2] as i32],
+            ((radius + 1) as u32) << 4,
+            &mut self.pkt_scratch,
+        );
+        let pub_up = self.pkt_scratch.split().freeze();
+        self.emit_packets(&[cr, pub_up], out);
+
+        let mut coords: Vec<(i32, i32)> = Vec::new();
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx * dx + dz * dz <= radius * radius {
+                    let coord = (center_x + dx, center_z + dz);
+                    if sent.insert(coord) {
+                        coords.push(coord);
+                    }
+                }
+            }
+        }
+        coords.sort_by_key(|&(cx, cz)| (cx - center_x).pow(2) + (cz - center_z).pow(2));
+
+        let mut batch = Vec::with_capacity(8);
+        for (cx, cz) in coords {
+            packet::encode_flat_level_chunk(cx, cz, &mut self.pkt_scratch);
+            batch.push(self.pkt_scratch.split().freeze());
+            if batch.len() >= 8 {
+                self.emit_packets(&batch, out);
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            self.emit_packets(&batch, out);
+        }
+    }
+
+    fn emit_packets(&mut self, pkts: &[Bytes], out: &mut Vec<SessionAction>) {
+        if encode_batch(pkts, self.framing, self.cipher.as_mut(), &mut self.batch_scratch).is_ok()
+        {
+            out.push(SessionAction::SendBatch(self.batch_scratch.split().freeze()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use bytes::BufMut;
+
+    use super::*;
+    use crate::bedrock::{PacketHeader, packet_id};
+    use crate::wire::{write_string_var_u32, write_var_i32, write_var_u32};
+
+    fn make_client_pkt(id: u16, body: impl FnOnce(&mut BytesMut)) -> Bytes {
+        let mut buf = BytesMut::new();
+        PacketHeader::new(id).encode(&mut buf);
+        body(&mut buf);
+        buf.freeze()
+    }
+
+    #[test]
+    fn full_nethernet_spawn_and_midgame_chunk_radius_skips_player_spawn() {
+        let mut session = BedrockSession::new(1, TransportKind::NetherNet, "world".into(), 1);
+        let client_framing_pre = BatchFraming {
+            prefix_0xfe: false,
+            compressed: false,
+        };
+        let client_framing_post = BatchFraming {
+            prefix_0xfe: false,
+            compressed: true,
+        };
+        let mut batch_buf = BytesMut::new();
+        let mut actions = Vec::new();
+
+        // 1. RequestNetworkSettings
+        let req = make_client_pkt(packet_id::REQUEST_NETWORK_SETTINGS, |b| {
+            b.put_i32(PROTOCOL_VERSION);
+        });
+        encode_batch(&[req], client_framing_pre, None, &mut batch_buf).expect("enc");
+        session.feed_batch(&batch_buf, &mut actions);
+        assert_eq!(actions.len(), 1);
+
+        // 2. Login (OIDC)
+        let jwt = format!(
+            "{}.{}.sig",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"ES384"}"#),
+            URL_SAFE_NO_PAD.encode(br#"{"xid":"12345","xname":"Steve","mid":"PF1"}"#)
+        );
+        let env = serde_json::json!({ "Token": jwt }).to_string();
+        let login = make_client_pkt(packet_id::LOGIN, |b| {
+            b.put_i32(PROTOCOL_VERSION);
+            let mut req_blob = BytesMut::new();
+            req_blob.put_i32_le(env.len() as i32);
+            req_blob.put_slice(env.as_bytes());
+            write_var_u32(b, req_blob.len() as u32);
+            b.put_slice(&req_blob);
+        });
+        actions.clear();
+        encode_batch(&[login], client_framing_post, None, &mut batch_buf).expect("enc");
+        session.feed_batch(&batch_buf, &mut actions);
+        assert!(!actions.is_empty());
+
+        // 3. ResourcePackClientResponse Completed -> StartGame sequence
+        let done_packs = make_client_pkt(packet_id::RESOURCE_PACK_CLIENT_RESPONSE, |b| {
+            write_var_u32(b, PACK_COMPLETED);
+            write_string_var_u32(b, "resourcepackstackfinished");
+        });
+        actions.clear();
+        encode_batch(&[done_packs], client_framing_post, None, &mut batch_buf).expect("enc");
+        session.feed_batch(&batch_buf, &mut actions);
+        assert!(!actions.is_empty());
+
+        // 4. Initial RequestChunkRadius -> Spawned
+        let rcr1 = make_client_pkt(packet_id::REQUEST_CHUNK_RADIUS, |b| {
+            write_var_i32(b, 2);
+            b.put_u8(16);
+        });
+        actions.clear();
+        encode_batch(&[rcr1], client_framing_post, None, &mut batch_buf).expect("enc");
+        session.feed_batch(&batch_buf, &mut actions);
+        assert!(session.is_playing());
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SessionAction::Spawned {
+                entity_id: 1,
+                name,
+                playfab_id,
+                ..
+            } if name == "Steve" && playfab_id == "PF1"
+        )));
+
+        // 5. Mid-game RequestChunkRadius MUST NOT emit PlayStatus(PlayerSpawn) again
+        let rcr2 = make_client_pkt(packet_id::REQUEST_CHUNK_RADIUS, |b| {
+            write_var_i32(b, 3);
+            b.put_u8(16);
+        });
+        actions.clear();
+        encode_batch(&[rcr2], client_framing_post, None, &mut batch_buf).expect("enc");
+        session.feed_batch(&batch_buf, &mut actions);
+        let mut decoded = Vec::new();
+        for act in &actions {
+            if let SessionAction::SendBatch(raw) = act {
+                decode_batch(raw, client_framing_post, None, &mut decoded).expect("dec");
+                for p in &decoded {
+                    let mut pr = crate::wire::Reader::new(p);
+                    let hdr = PacketHeader::decode(&mut pr).expect("hdr");
+                    assert_ne!(hdr.id, packet_id::PLAY_STATUS);
+                }
+            }
+        }
+    }
+}
