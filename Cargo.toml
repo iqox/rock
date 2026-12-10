@@ -1,0 +1,14 @@
+[package]
+name = "rock"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Authoritative Minecraft: Bedrock Edition server crafted in pure Sans-I/O Rust"
+
+[dependencies]
+bytes = "1"
+slab = "0.4"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
