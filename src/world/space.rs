@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 
@@ -9,6 +9,7 @@ use crate::world::{BlockId, BlockPalette, BlockPos, ChunkPos};
 pub struct World {
     palette: BlockPalette,
     chunks: HashMap<ChunkPos, Chunk>,
+    dirty: HashSet<ChunkPos>,
 }
 
 impl World {
@@ -17,6 +18,7 @@ impl World {
         Self {
             palette: BlockPalette::canonical(),
             chunks: HashMap::with_capacity(256),
+            dirty: HashSet::new(),
         }
     }
 
@@ -40,7 +42,11 @@ impl World {
             .chunks
             .entry(pos.chunk_pos())
             .or_insert_with(|| Chunk::flat(palette));
-        chunk.set_block(pos, id)
+        let prev = chunk.set_block(pos, id)?;
+        if prev != id {
+            self.dirty.insert(pos.chunk_pos());
+        }
+        Some(prev)
     }
 
     pub fn chunk_packet(&mut self, pos: ChunkPos) -> Bytes {
@@ -51,6 +57,23 @@ impl World {
             .entry(pos)
             .or_insert_with(|| Chunk::flat(palette));
         chunk.level_chunk_packet(pos, air)
+    }
+
+    /// Replaces the in-memory chunk with one restored from disk (engine cold load).
+    pub fn install_chunk(&mut self, pos: ChunkPos, chunk: Chunk) {
+        self.chunks.insert(pos, chunk);
+    }
+
+    /// Drains the edited chunks pending persistence; chunks stay loaded in memory.
+    #[must_use]
+    pub fn take_dirty(&mut self) -> Vec<(ChunkPos, Chunk)> {
+        let mut drained: Vec<(ChunkPos, Chunk)> = Vec::with_capacity(self.dirty.len());
+        for pos in self.dirty.drain() {
+            if let Some(chunk) = self.chunks.get(&pos) {
+                drained.push((pos, chunk.clone()));
+            }
+        }
+        drained
     }
 }
 
@@ -79,6 +102,11 @@ mod tests {
         let prev = world.set_block(BlockPos::new(3, 5, 4), dirt).expect("in bounds");
         assert_eq!(prev, air);
         assert_eq!(world.block_at(BlockPos::new(3, 5, 4)), dirt);
+
+        let dirty = world.take_dirty();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].0, ChunkPos { x: 0, z: 0 });
+        assert!(world.take_dirty().is_empty());
 
         let wire3 = world.chunk_packet(ChunkPos { x: 0, z: 0 });
         assert_ne!(wire1.as_ptr(), wire3.as_ptr());

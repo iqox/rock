@@ -20,9 +20,11 @@ use crate::config::{Config, Mtu};
 use crate::nethernet::SessionId;
 use crate::peer::{OpeningPeer, PeerAction, PeerEvent, PeerId, PeerSlot};
 use crate::raknet::{self, OfflinePacket, OutgoingOffline, PROTOCOL_VERSION, PacketKind};
-use crate::world::{BlockId, BlockPos, World};
+use crate::world::storage::{ChunkStore, LevelDat, autosave_interval_ms};
+use crate::world::{BlockId, BlockPos, Chunk, ChunkPos, World};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_PENDING_SAVES: usize = 8;
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum TransportKind {
@@ -78,7 +80,7 @@ pub enum EngineInput {
     Shutdown,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub enum EngineOutput {
     UdpSend { to: SocketAddr, bytes: Bytes },
     PeerConnected {
@@ -97,6 +99,8 @@ pub enum EngineOutput {
         peer: u64,
         reason: &'static str,
     },
+    /// Edited chunks drained from the `World`, handed to the async edge for I/O.
+    SaveWorld(Vec<(ChunkPos, Chunk)>),
 }
 
 pub struct UdpOutbound {
@@ -109,6 +113,8 @@ pub struct Engine {
     config: Config,
     catalog: &'static Catalog,
     world: World,
+    store: ChunkStore,
+    last_autosave_ms: u64,
     peers: Slab<PeerSlot>,
     by_addr: HashMap<SocketAddr, PeerId>,
     nethernet_peers: HashMap<SessionId, mpsc::Sender<Bytes>>,
@@ -124,10 +130,13 @@ impl Engine {
     #[must_use]
     pub fn new(config: Config, catalog: &'static Catalog) -> Self {
         let cap = config.max_peers.get();
+        let store = ChunkStore::new(config.world_dir.clone());
         Self {
             config,
             catalog,
             world: World::new(),
+            store,
+            last_autosave_ms: 0,
             peers: Slab::with_capacity(cap),
             by_addr: HashMap::with_capacity(cap),
             nethernet_peers: HashMap::with_capacity(cap),
@@ -344,6 +353,21 @@ impl Engine {
             );
             self.drain_peer_actions(id, addr, now_ms, out);
         }
+        self.autosave(now_ms, out);
+    }
+
+    /// Autosave cadence: edited chunks are drained on the tick and persisted by the
+    /// async edge, so 20 TPS stepping never touches the disk.
+    fn autosave(&mut self, now_ms: u64, out: &mut Vec<EngineOutput>) {
+        if now_ms.saturating_sub(self.last_autosave_ms) < autosave_interval_ms(self.config.autosave_secs)
+        {
+            return;
+        }
+        self.last_autosave_ms = now_ms;
+        let dirty = self.world.take_dirty();
+        if !dirty.is_empty() {
+            out.push(EngineOutput::SaveWorld(dirty));
+        }
     }
 
     fn on_shutdown(&mut self, out: &mut Vec<EngineOutput>) {
@@ -370,6 +394,10 @@ impl Engine {
                 peer: id.0,
                 reason: "server shutdown",
             });
+        }
+        let dirty = self.world.take_dirty();
+        if !dirty.is_empty() {
+            out.push(EngineOutput::SaveWorld(dirty));
         }
     }
 
@@ -746,6 +774,10 @@ pub async fn run(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let start = Instant::now();
+    let io_store = engine.store.clone();
+    let mut saves = tokio::task::JoinSet::new();
+    restore_world(&mut engine, &io_store, &mut saves).await;
+
     let mut ticker = tokio::time::interval(TICK_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut outputs = Vec::with_capacity(16);
@@ -756,6 +788,7 @@ pub async fn run(
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     engine.step(EngineInput::Shutdown, &mut outputs);
+                    dispatch_outputs(&mut outputs, &io_store, &mut saves).await;
                     forward_outputs(&outputs, &tx);
                     let _ = online_tx.send(0);
                     outputs.clear();
@@ -765,6 +798,7 @@ pub async fn run(
             _ = ticker.tick() => {
                 let now_ms = start.elapsed().as_millis() as u64;
                 engine.step(EngineInput::Tick { now_ms }, &mut outputs);
+                dispatch_outputs(&mut outputs, &io_store, &mut saves).await;
                 forward_outputs(&outputs, &tx);
                 sync_online(&engine, &mut last_online, &online_tx);
                 outputs.clear();
@@ -772,18 +806,104 @@ pub async fn run(
             maybe_input = rx.recv() => {
                 let Some(input) = maybe_input else {
                     engine.step(EngineInput::Shutdown, &mut outputs);
+                    dispatch_outputs(&mut outputs, &io_store, &mut saves).await;
                     forward_outputs(&outputs, &tx);
                     let _ = online_tx.send(0);
                     outputs.clear();
                     break;
                 };
                 engine.step(input, &mut outputs);
+                dispatch_outputs(&mut outputs, &io_store, &mut saves).await;
                 forward_outputs(&outputs, &tx);
                 sync_online(&engine, &mut last_online, &online_tx);
                 outputs.clear();
             }
         }
     }
+    // Graceful shutdown: no spawn_blocking task may outlive the engine.
+    while let Some(finished) = saves.join_next().await {
+        if let Err(e) = finished {
+            warn!(error = %e, "world save task aborted");
+        }
+    }
+}
+
+/// Cold load: edited chunks from disk are installed before the first tick, so a
+/// restarted server never shows stale flat terrain where players built.
+async fn restore_world(engine: &mut Engine, io_store: &ChunkStore, saves: &mut tokio::task::JoinSet<()>) {
+    let chunks_store = io_store.clone();
+    let loaded = tokio::task::spawn_blocking(move || chunks_store.load_all()).await;
+    match loaded {
+        Ok(Ok(chunks)) => {
+            let restored = chunks.len();
+            for (pos, chunk) in chunks {
+                engine.world.install_chunk(pos, chunk);
+            }
+            info!(chunks = restored, "world restored from disk");
+        }
+        Ok(Err(e)) => warn!(error = %e, "world load failed; generating flat"),
+        Err(e) => warn!(error = %e, "world load task aborted; generating flat"),
+    }
+
+    let level_store = io_store.clone();
+    let level_name = engine.config.level_name.as_str().to_owned();
+    let _ = saves.spawn_blocking(move || {
+        match level_store.load_level_dat() {
+            Ok(Some(level)) => {
+                if level.name != level_name {
+                    warn!(
+                        disk = %level.name,
+                        config = %level_name,
+                        "level name mismatch with on-disk world"
+                    );
+                }
+            }
+            Ok(None) => {
+                let saved_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+                    .unwrap_or(0);
+                if let Err(e) = level_store.save_level_dat(&LevelDat {
+                    name: level_name.clone(),
+                    saved_at_unix: saved_at,
+                }) {
+                    warn!(error = %e, "initial level.dat write failed");
+                }
+            }
+            Err(e) => warn!(error = %e, "level.dat unreadable"),
+        }
+    });
+}
+
+/// Intercepts `SaveWorld` outputs and offloads them to `spawn_blocking` with a bounded
+/// work queue; everything else is left for the transport loop.
+async fn dispatch_outputs(
+    outputs: &mut Vec<EngineOutput>,
+    io_store: &ChunkStore,
+    saves: &mut tokio::task::JoinSet<()>,
+) {
+    let mut rest = Vec::with_capacity(outputs.len());
+    for output in outputs.drain(..) {
+        match output {
+            EngineOutput::SaveWorld(chunks) => {
+                while saves.len() >= MAX_PENDING_SAVES {
+                    match saves.join_next().await {
+                        Some(Ok(())) => {}
+                        Some(Err(e)) => warn!(error = %e, "world save task aborted"),
+                        None => break,
+                    }
+                }
+                let store = io_store.clone();
+                saves.spawn_blocking(move || {
+                    if let Err(e) = store.save_batch(&chunks) {
+                        warn!(error = %e, count = chunks.len(), "world autosave failed");
+                    }
+                });
+            }
+            other => rest.push(other),
+        }
+    }
+    *outputs = rest;
 }
 
 fn sync_online(engine: &Engine, last_online: &mut usize, online_tx: &watch::Sender<usize>) {
@@ -830,6 +950,7 @@ fn forward_outputs(outputs: &[EngineOutput], tx: &mpsc::Sender<UdpOutbound>) {
             } => {
                 info!(?transport, peer, reason, "session closed");
             }
+            EngineOutput::SaveWorld(_) => {}
         }
     }
 }

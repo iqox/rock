@@ -9,10 +9,23 @@ use crate::world::{BlockId, BlockPalette, BlockPos, ChunkPos};
 pub const SUBCHUNKS_PER_CHUNK: usize = 24;
 const PLAINS_BIOME_ID: i32 = 1;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum SubChunk {
     Uniform(BlockId),
     Dense(Box<[BlockId; 4096]>),
+}
+
+/// Palette + packed indices shared by the wire (`SubChunk v9`) and disk encodings.
+pub(crate) struct PackedIndices {
+    pub palette: Vec<BlockId>,
+    pub bits: u8,
+    pub words: Vec<u32>,
+}
+
+/// Storage view of a subchunk: uniform id, or palette + packed words.
+pub(crate) enum SubChunkData {
+    Uniform(BlockId),
+    Dense(PackedIndices),
 }
 
 impl SubChunk {
@@ -46,6 +59,40 @@ impl SubChunk {
         matches!(self, Self::Uniform(cur) if cur.0 == id.0)
     }
 
+    /// Storage projection; a dense chunk whose cells collapsed to one block is stored
+    /// uniform to keep files minimal.
+    pub(crate) fn to_storage(&self) -> SubChunkData {
+        match self {
+            Self::Uniform(id) => SubChunkData::Uniform(*id),
+            Self::Dense(cells) => {
+                let packed = pack_cells(cells);
+                if packed.bits == 0 {
+                    SubChunkData::Uniform(packed.palette[0])
+                } else {
+                    SubChunkData::Dense(packed)
+                }
+            }
+        }
+    }
+
+    /// Rebuilds a dense subchunk from stored palette + packed words; `None` on any
+    /// out-of-range index (the caller turns that into a typed corrupt-file error).
+    pub(crate) fn from_packed(palette: &[BlockId], bits: u8, words: &[u32]) -> Option<Self> {
+        if bits == 0 || bits > 16 {
+            return None;
+        }
+        let bits_usize = usize::from(bits);
+        let per_word = 32 / bits_usize;
+        let mask = (1_u32 << bits) - 1;
+        let mut cells = Box::new([BlockId(0); 4096]);
+        for (i, cell) in cells.iter_mut().enumerate() {
+            let word = *words.get(i / per_word)?;
+            let shift = (i % per_word) * bits_usize;
+            *cell = *palette.get(((word >> shift) & mask) as usize)?;
+        }
+        Some(Self::Dense(cells))
+    }
+
     fn encode_v9(&self, sub_y: i8, dst: &mut BytesMut) {
         dst.put_u8(9);
         dst.put_u8(1);
@@ -57,45 +104,19 @@ impl SubChunk {
                 write_var_i32(dst, id.0 as i32);
             }
             Self::Dense(cells) => {
-                let mut palette = Vec::with_capacity(8);
-                let mut to_idx = HashMap::with_capacity(8);
-                let mut indices = [0u32; 4096];
-
-                for (i, &block) in cells.iter().enumerate() {
-                    let pal_idx = match to_idx.get(&block) {
-                        Some(&idx) => idx,
-                        None => {
-                            let idx = palette.len() as u32;
-                            palette.push(block);
-                            to_idx.insert(block, idx);
-                            idx
-                        }
-                    };
-                    indices[i] = pal_idx;
-                }
-
-                let bits = bits_for_palette(palette.len());
-                if bits == 0 {
+                let packed = pack_cells(cells);
+                if packed.bits == 0 {
                     dst.put_u8(0x01);
-                    write_var_i32(dst, palette[0].0 as i32);
+                    write_var_i32(dst, packed.palette[0].0 as i32);
                     return;
                 }
 
-                dst.put_u8((bits << 1) | 1);
-                let per_word = 32usize / usize::from(bits);
-                let word_count = 4096usize.div_ceil(per_word);
-                let mut words = vec![0u32; word_count];
-                for (block_idx, &pal_idx) in indices.iter().enumerate() {
-                    let word_idx = block_idx / per_word;
-                    let shift = (block_idx % per_word) * usize::from(bits);
-                    words[word_idx] |= pal_idx << shift;
+                dst.put_u8((packed.bits << 1) | 1);
+                for word in &packed.words {
+                    dst.put_u32_le(*word);
                 }
-                for word in words {
-                    dst.put_u32_le(word);
-                }
-
-                write_var_i32(dst, palette.len() as i32);
-                for entry in palette {
+                write_var_i32(dst, packed.palette.len() as i32);
+                for entry in &packed.palette {
                     write_var_i32(dst, entry.0 as i32);
                 }
             }
@@ -103,6 +124,48 @@ impl SubChunk {
     }
 }
 
+fn pack_cells(cells: &[BlockId; 4096]) -> PackedIndices {
+    let mut palette = Vec::with_capacity(8);
+    let mut to_idx = HashMap::with_capacity(8);
+    let mut indices = [0u32; 4096];
+
+    for (i, &block) in cells.iter().enumerate() {
+        let pal_idx = match to_idx.get(&block) {
+            Some(&idx) => idx,
+            None => {
+                let idx = palette.len() as u32;
+                palette.push(block);
+                to_idx.insert(block, idx);
+                idx
+            }
+        };
+        indices[i] = pal_idx;
+    }
+
+    let bits = bits_for_palette(palette.len());
+    if bits == 0 {
+        return PackedIndices {
+            palette,
+            bits,
+            words: Vec::new(),
+        };
+    }
+    let per_word = 32usize / usize::from(bits);
+    let word_count = 4096usize.div_ceil(per_word);
+    let mut words = vec![0u32; word_count];
+    for (block_idx, &pal_idx) in indices.iter().enumerate() {
+        let word_idx = block_idx / per_word;
+        let shift = (block_idx % per_word) * usize::from(bits);
+        words[word_idx] |= pal_idx << shift;
+    }
+    PackedIndices {
+        palette,
+        bits,
+        words,
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Chunk {
     subchunks: [SubChunk; SUBCHUNKS_PER_CHUNK],
     cached_wire: Option<Bytes>,
@@ -188,6 +251,21 @@ impl Chunk {
         let frozen = pkt.freeze();
         self.cached_wire = Some(frozen.clone());
         frozen
+    }
+
+    /// Storage access to the 24 subchunks (index 0 = lowest sub-y).
+    #[must_use]
+    pub(crate) fn subchunks(&self) -> &[SubChunk; SUBCHUNKS_PER_CHUNK] {
+        &self.subchunks
+    }
+
+    /// Rebuilds a chunk from decoded subchunks; the wire cache starts cold.
+    #[must_use]
+    pub(crate) fn from_subchunks(subchunks: [SubChunk; SUBCHUNKS_PER_CHUNK]) -> Self {
+        Self {
+            subchunks,
+            cached_wire: None,
+        }
     }
 }
 

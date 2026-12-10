@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
+use std::path::PathBuf;
 
 /// Negotiated UDP MTU bounded to RakNet v11's safe floor and ceiling.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
@@ -84,6 +85,8 @@ pub struct Config {
     pub version_name: &'static str,
     pub mtu_cap: Mtu,
     pub channel_capacity: NonZeroUsize,
+    pub world_dir: PathBuf,
+    pub autosave_secs: NonZeroU32,
 }
 
 impl Default for Config {
@@ -101,6 +104,8 @@ impl Default for Config {
             version_name: "1.26.70",
             mtu_cap: Mtu::clamp(1400),
             channel_capacity: NonZeroUsize::MIN.saturating_add(1023),
+            world_dir: PathBuf::from("world"),
+            autosave_secs: NonZeroU32::MIN.saturating_add(59),
         }
     }
 }

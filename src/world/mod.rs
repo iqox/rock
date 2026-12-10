@@ -1,5 +1,8 @@
 pub mod chunk;
 pub mod space;
+pub mod storage;
+
+pub use chunk::Chunk;
 
 pub use space::World;
 
