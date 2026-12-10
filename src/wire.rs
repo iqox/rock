@@ -113,6 +113,10 @@ impl<'a> Reader<'a> {
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
+    pub fn read_i16_le(&mut self) -> Result<i16, WireError> {
+        Ok(self.read_u16_le()? as i16)
+    }
+
     pub fn read_u24_le(&mut self) -> Result<U24, WireError> {
         let b = self.take(3)?;
         Ok(U24::new(u32::from_le_bytes([b[0], b[1], b[2], 0])))
@@ -131,6 +135,11 @@ impl<'a> Reader<'a> {
     pub fn read_i32_le(&mut self) -> Result<i32, WireError> {
         let b = self.take(4)?;
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn read_u32_le(&mut self) -> Result<u32, WireError> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     pub fn read_f32_le(&mut self) -> Result<f32, WireError> {

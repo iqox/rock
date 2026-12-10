@@ -27,6 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let config = Config::default();
+    let catalog = bedrock::catalog::Catalog::embedded()?;
     let cap = config.channel_capacity.get();
     let bind_addr = config.bind_addr;
     let udp_socket = net::bind(bind_addr).await?;
@@ -42,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!(raknet_udp = %udp_addr, nethernet_http = %tcp_addr, protocol = config.protocol_version, "rock listening");
 
     let engine_task = tokio::spawn(engine::run(
-        Engine::new(config.clone()),
+        Engine::new(config.clone(), catalog),
         to_engine_rx,
         from_engine_tx,
         online_tx,

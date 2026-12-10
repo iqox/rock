@@ -4,12 +4,15 @@ use bytes::{Bytes, BytesMut};
 
 use crate::bedrock::auth::{PlayerIdentity, decode_login_request};
 use crate::bedrock::batch::{decode_batch, encode_batch};
+use crate::bedrock::catalog::Catalog;
 use crate::bedrock::cipher::{ServerHandshake, SessionCipher};
+use crate::bedrock::inventory::{Inventory, StackRequestEntry, group_by_container};
 use crate::bedrock::multiplayer::PlayerSnapshot;
 use crate::bedrock::packet::{
-    self, ClientPacket, INPUT_FLAG_START_FLYING, INPUT_FLAG_STOP_FLYING, PACK_ALL_DOWNLOADED,
-    PACK_COMPLETED, PACK_REFUSED, PACK_SEND_PACKS, PLAY_STATUS_LOGIN_SUCCESS,
-    PLAY_STATUS_PLAYER_SPAWN,
+    self, ClientPacket, INTERACT_OPEN_INVENTORY, INPUT_FLAG_START_FLYING, INPUT_FLAG_STOP_FLYING,
+    PACK_ALL_DOWNLOADED, PACK_COMPLETED, PACK_REFUSED, PACK_SEND_PACKS, PLAY_STATUS_LOGIN_SUCCESS,
+    PLAY_STATUS_PLAYER_SPAWN, STACK_RESPONSE_STATUS_ERROR, STACK_RESPONSE_STATUS_OK,
+    WINDOW_ARMOR, WINDOW_INVENTORY, WINDOW_OFFHAND,
 };
 use crate::bedrock::{BatchFraming, PROTOCOL_VERSION};
 use crate::engine::TransportKind;
@@ -17,6 +20,9 @@ use crate::world::{BlockId, BlockPos, ChunkPos, World};
 
 const DEFAULT_SPAWN_POS: [f32; 3] = [0.5, -60.0, 0.5];
 const MAX_CHUNK_RADIUS: i32 = 16;
+const GAME_TYPE_SURVIVAL: i32 = 0;
+const GAME_TYPE_CREATIVE: i32 = 1;
+const GAME_TYPE_SPECTATOR: i32 = 6;
 
 pub struct AwaitingSettings;
 pub struct AwaitingLogin;
@@ -25,9 +31,11 @@ pub struct AwaitingHandshake {
 }
 pub struct AwaitingPacks {
     identity: PlayerIdentity,
+    inventory: Inventory,
 }
 pub struct Spawning {
     identity: PlayerIdentity,
+    inventory: Inventory,
 }
 pub struct Playing {
     identity: PlayerIdentity,
@@ -36,6 +44,7 @@ pub struct Playing {
     pitch: f32,
     flying: bool,
     sent_chunks: HashSet<(i32, i32)>,
+    inventory: Inventory,
 }
 
 pub enum SessionPhase {
@@ -50,6 +59,7 @@ pub enum SessionPhase {
 #[derive(PartialEq, Debug)]
 pub enum SessionAction {
     SendBatch(Bytes),
+    Broadcast(Bytes),
     Spawned(PlayerSnapshot),
     Moved {
         entity_id: i64,
@@ -68,6 +78,7 @@ pub enum SessionAction {
     PlaceBlock {
         pos: BlockPos,
         block: BlockId,
+        consume: bool,
     },
     Chat {
         sender: String,
@@ -81,6 +92,7 @@ pub struct BedrockSession {
     transport: TransportKind,
     world_name: String,
     gamemode: i32,
+    catalog: &'static Catalog,
     framing: BatchFraming,
     cipher: Option<SessionCipher>,
     phase: SessionPhase,
@@ -96,12 +108,14 @@ impl BedrockSession {
         transport: TransportKind,
         world_name: String,
         gamemode: i32,
+        catalog: &'static Catalog,
     ) -> Self {
         Self {
             entity_id,
             transport,
             world_name,
             gamemode,
+            catalog,
             framing: BatchFraming {
                 prefix_0xfe: transport == TransportKind::RakNet,
                 compressed: false,
@@ -227,7 +241,10 @@ impl BedrockSession {
                 }
 
                 self.send_login_success_and_packs(out);
-                self.phase = SessionPhase::AwaitingPacks(AwaitingPacks { identity });
+                self.phase = SessionPhase::AwaitingPacks(AwaitingPacks {
+                    identity,
+                    inventory: Inventory::new(),
+                });
             }
             (SessionPhase::AwaitingHandshake(_), ClientPacket::ClientToServerHandshake) => {
                 let SessionPhase::AwaitingHandshake(taken) = std::mem::replace(
@@ -239,6 +256,7 @@ impl BedrockSession {
                 self.send_login_success_and_packs(out);
                 self.phase = SessionPhase::AwaitingPacks(AwaitingPacks {
                     identity: taken.identity,
+                    inventory: Inventory::new(),
                 });
             }
             (
@@ -258,9 +276,10 @@ impl BedrockSession {
                     ) else {
                         return;
                     };
-                    self.send_start_game_sequence(&taken.identity, out);
+                    self.send_start_game_sequence(&taken.identity, &taken.inventory, out);
                     self.phase = SessionPhase::Spawning(Spawning {
                         identity: taken.identity,
+                        inventory: taken.inventory,
                     });
                 }
                 _ => {}
@@ -305,6 +324,7 @@ impl BedrockSession {
                     pitch: 0.0,
                     flying: false,
                     sent_chunks,
+                    inventory: taken.inventory,
                 });
                 out.push(SessionAction::Spawned(snapshot));
             }
@@ -366,11 +386,11 @@ impl BedrockSession {
                 for pos in block_breaks {
                     out.push(SessionAction::BreakBlock { pos });
                 }
-                if let Some((clicked, face, block)) = place_attempt {
-                    out.push(SessionAction::PlaceBlock {
-                        pos: clicked.offset_face(face),
-                        block,
-                    });
+                if let Some((clicked, face, held_rt)) = place_attempt
+                    && let Some(action) =
+                        Self::validated_place(self.gamemode, p, clicked, face, held_rt.0)
+                {
+                    out.push(action);
                 }
 
                 if flying_changed {
@@ -381,17 +401,74 @@ impl BedrockSession {
                 }
             }
             (
-                SessionPhase::Playing(_),
+                SessionPhase::Playing(p),
                 ClientPacket::PlaceBlock {
                     clicked_pos,
                     face,
                     held_block,
                 },
             ) => {
-                out.push(SessionAction::PlaceBlock {
-                    pos: clicked_pos.offset_face(face),
-                    block: held_block,
-                });
+                if let Some(action) =
+                    Self::validated_place(self.gamemode, p, clicked_pos, face, held_block.0)
+                {
+                    out.push(action);
+                }
+            }
+            (SessionPhase::Playing(p), ClientPacket::Interact { action_type }) => {
+                if action_type == INTERACT_OPEN_INVENTORY && !p.inventory.is_opened() {
+                    p.inventory.set_opened(true);
+                    packet::encode_container_open(
+                        WINDOW_INVENTORY,
+                        BlockPos::new(
+                            p.position[0].floor() as i32,
+                            p.position[1].floor() as i32,
+                            p.position[2].floor() as i32,
+                        ),
+                        &mut self.pkt_scratch,
+                    );
+                    let open = self.pkt_scratch.split().freeze();
+                    self.emit_packets(&[open], out);
+                }
+            }
+            (SessionPhase::Playing(p), ClientPacket::ContainerClose { window_id }) => {
+                match window_id {
+                    WINDOW_INVENTORY => {
+                        p.inventory.set_opened(false);
+                        packet::encode_container_close(WINDOW_INVENTORY, 0, &mut self.pkt_scratch);
+                        let close = self.pkt_scratch.split().freeze();
+                        self.emit_packets(&[close], out);
+                    }
+                    0xff => p.inventory.set_opened(false),
+                    other => {
+                        packet::encode_container_close(other, 0, &mut self.pkt_scratch);
+                        let close = self.pkt_scratch.split().freeze();
+                        self.emit_packets(&[close], out);
+                    }
+                }
+            }
+            (
+                SessionPhase::Playing(p),
+                ClientPacket::MobEquipment {
+                    hotbar_slot,
+                    window_id,
+                },
+            ) => {
+                if window_id == WINDOW_INVENTORY
+                    && p.inventory.select_hotbar(hotbar_slot).is_ok()
+                {
+                    packet::encode_mob_equipment(
+                        self.entity_id as u64,
+                        p.inventory.held_item(),
+                        p.inventory.held_slot(),
+                        WINDOW_INVENTORY,
+                        &mut self.pkt_scratch,
+                    );
+                    let equipment = self.pkt_scratch.split().freeze();
+                    out.push(SessionAction::Broadcast(equipment));
+                }
+            }
+            (SessionPhase::Playing(_), ClientPacket::ItemStackRequest { entries }) => {
+                self.handle_stack_request(&entries, out);
             }
             (SessionPhase::Playing(_), ClientPacket::Animate { action_type }) => {
                 out.push(SessionAction::Animated {
@@ -414,6 +491,134 @@ impl BedrockSession {
         }
     }
 
+    /// Server-authoritative placement: the client may only place what the held slot
+    /// actually contains; the runtime id it reports must match ours.
+    fn validated_place(
+        gamemode: i32,
+        p: &Playing,
+        clicked: BlockPos,
+        face: u8,
+        held_runtime_id: u32,
+    ) -> Option<SessionAction> {
+        let block = p.inventory.held_item().block()?;
+        if block.0 != held_runtime_id {
+            return None;
+        }
+        Some(SessionAction::PlaceBlock {
+            pos: clicked.offset_face(face),
+            block,
+            consume: gamemode == GAME_TYPE_SURVIVAL,
+        })
+    }
+
+    fn handle_stack_request(
+        &mut self,
+        entries: &[StackRequestEntry],
+        out: &mut Vec<SessionAction>,
+    ) {
+        let SessionPhase::Playing(p) = &mut self.phase else {
+            return;
+        };
+        // The inventory is detached so codecs can run against session buffers while it
+        // is being mutated; it is always returned, even for rejected requests.
+        let mut inventory = std::mem::take(&mut p.inventory);
+        let creative =
+            self.gamemode == GAME_TYPE_CREATIVE || self.gamemode == GAME_TYPE_SPECTATOR;
+        let before_held = inventory.held_item().clone();
+        let before_armor = inventory.armor().clone();
+        let before_offhand = inventory.offhand().clone();
+
+        let mut responses = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let containers = inventory
+                .apply_request(self.catalog, entry, creative)
+                .map(|updates| group_by_container(&updates));
+            responses.push(match containers {
+                Ok(groups) => packet::StackResponseEntry {
+                    status: STACK_RESPONSE_STATUS_OK,
+                    request_id: entry.request_id,
+                    containers: groups,
+                },
+                Err(_) => packet::StackResponseEntry {
+                    status: STACK_RESPONSE_STATUS_ERROR,
+                    request_id: entry.request_id,
+                    containers: Vec::new(),
+                },
+            });
+        }
+        packet::encode_item_stack_response(&responses, &mut self.pkt_scratch);
+        let response = self.pkt_scratch.split().freeze();
+        self.emit_packets(&[response], out);
+
+        let held_changed = inventory.held_item() != &before_held;
+        let armor_changed = inventory.armor() != &before_armor;
+        let offhand_changed = inventory.offhand() != &before_offhand;
+        if held_changed {
+            let slot = inventory.held_slot();
+            packet::encode_mob_equipment(
+                self.entity_id as u64,
+                inventory.held_item(),
+                slot,
+                WINDOW_INVENTORY,
+                &mut self.pkt_scratch,
+            );
+            let equipment = self.pkt_scratch.split().freeze();
+            out.push(SessionAction::Broadcast(equipment));
+        }
+        if armor_changed {
+            packet::encode_mob_armour_equipment(
+                self.entity_id as u64,
+                inventory.armor(),
+                &mut self.pkt_scratch,
+            );
+            let armor = self.pkt_scratch.split().freeze();
+            out.push(SessionAction::Broadcast(armor));
+        }
+        if offhand_changed {
+            packet::encode_mob_equipment(
+                self.entity_id as u64,
+                inventory.offhand(),
+                0,
+                WINDOW_OFFHAND,
+                &mut self.pkt_scratch,
+            );
+            let offhand = self.pkt_scratch.split().freeze();
+            out.push(SessionAction::Broadcast(offhand));
+        }
+
+        if let SessionPhase::Playing(p) = &mut self.phase {
+            p.inventory = inventory;
+        }
+    }
+
+    /// Consumes the held stack after the engine accepted a survival placement and
+    /// notifies the owner plus observers.
+    pub fn consume_held_equipment(&mut self, out: &mut Vec<SessionAction>) {
+        let SessionPhase::Playing(p) = &mut self.phase else {
+            return;
+        };
+        if !p.inventory.consume_held() {
+            return;
+        }
+        let slot = p.inventory.held_slot();
+        packet::encode_mob_equipment(
+            self.entity_id as u64,
+            p.inventory.held_item(),
+            slot,
+            WINDOW_INVENTORY,
+            &mut self.pkt_scratch,
+        );
+        out.push(SessionAction::SendBatch(self.pkt_scratch.split().freeze()));
+        packet::encode_mob_equipment(
+            self.entity_id as u64,
+            p.inventory.held_item(),
+            slot,
+            WINDOW_INVENTORY,
+            &mut self.pkt_scratch,
+        );
+        out.push(SessionAction::Broadcast(self.pkt_scratch.split().freeze()));
+    }
+
     fn send_login_success_and_packs(&mut self, out: &mut Vec<SessionAction>) {
         packet::encode_play_status(PLAY_STATUS_LOGIN_SUCCESS, &mut self.pkt_scratch);
         let ok = self.pkt_scratch.split().freeze();
@@ -425,9 +630,10 @@ impl BedrockSession {
     fn send_start_game_sequence(
         &mut self,
         identity: &PlayerIdentity,
+        inventory: &Inventory,
         out: &mut Vec<SessionAction>,
     ) {
-        let mut pkts = Vec::with_capacity(9);
+        let mut pkts = Vec::with_capacity(12);
         if packet::encode_jigsaw_structure_data(&mut self.pkt_scratch).is_ok() {
             pkts.push(self.pkt_scratch.split().freeze());
         }
@@ -444,11 +650,29 @@ impl BedrockSession {
         {
             pkts.push(self.pkt_scratch.split().freeze());
         }
-        packet::encode_empty_item_registry(&mut self.pkt_scratch);
+        packet::encode_item_registry(self.catalog, &mut self.pkt_scratch);
         pkts.push(self.pkt_scratch.split().freeze());
         packet::encode_empty_biome_definitions(&mut self.pkt_scratch);
         pkts.push(self.pkt_scratch.split().freeze());
-        packet::encode_empty_creative_content(&mut self.pkt_scratch);
+        packet::encode_creative_content(self.catalog, &mut self.pkt_scratch);
+        pkts.push(self.pkt_scratch.split().freeze());
+        packet::encode_inventory_content(
+            u32::from(WINDOW_INVENTORY),
+            inventory.main(),
+            &mut self.pkt_scratch,
+        );
+        pkts.push(self.pkt_scratch.split().freeze());
+        packet::encode_inventory_content(
+            u32::from(WINDOW_ARMOR),
+            inventory.armor(),
+            &mut self.pkt_scratch,
+        );
+        pkts.push(self.pkt_scratch.split().freeze());
+        packet::encode_inventory_content(
+            u32::from(WINDOW_OFFHAND),
+            std::slice::from_ref(inventory.offhand()),
+            &mut self.pkt_scratch,
+        );
         pkts.push(self.pkt_scratch.split().freeze());
         packet::encode_player_actor_data(
             self.entity_id as u64,
@@ -539,7 +763,13 @@ mod tests {
     #[test]
     fn full_nethernet_spawn_and_midgame_chunk_radius_skips_player_spawn() {
         let mut world = World::new();
-        let mut session = BedrockSession::new(1, TransportKind::NetherNet, "world".into(), 1);
+        let mut session = BedrockSession::new(
+            1,
+            TransportKind::NetherNet,
+            "world".into(),
+            1,
+            Catalog::embedded().expect("embedded asset is valid"),
+        );
         let client_framing_pre = BatchFraming {
             prefix_0xfe: false,
             compressed: false,

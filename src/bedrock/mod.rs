@@ -1,6 +1,9 @@
 pub mod auth;
 pub mod batch;
+pub mod catalog;
 pub mod cipher;
+pub mod inventory;
+pub mod item;
 pub mod multiplayer;
 pub mod nbt;
 pub mod packet;
@@ -27,10 +30,16 @@ pub mod packet_id {
     pub const START_GAME: u16 = 11;
     pub const ADD_PLAYER: u16 = 12;
     pub const REMOVE_ACTOR: u16 = 14;
+    pub const MOB_EQUIPMENT: u16 = 31;
+    pub const MOB_ARMOUR_EQUIPMENT: u16 = 32;
+    pub const INTERACT: u16 = 33;
     pub const MOVE_PLAYER: u16 = 19;
     pub const UPDATE_BLOCK: u16 = 21;
     pub const LEVEL_EVENT: u16 = 25;
     pub const UPDATE_ATTRIBUTES: u16 = 29;
+    pub const CONTAINER_OPEN: u16 = 46;
+    pub const CONTAINER_CLOSE: u16 = 47;
+    pub const INVENTORY_CONTENT: u16 = 49;
     pub const INVENTORY_TRANSACTION: u16 = 30;
     pub const SET_ACTOR_DATA: u16 = 39;
     pub const ANIMATE: u16 = 44;
@@ -44,6 +53,8 @@ pub mod packet_id {
     pub const LEVEL_SOUND_EVENT: u16 = 123;
     pub const NETWORK_SETTINGS: u16 = 143;
     pub const PLAYER_AUTH_INPUT: u16 = 144;
+    pub const ITEM_STACK_REQUEST: u16 = 147;
+    pub const ITEM_STACK_RESPONSE: u16 = 148;
     pub const CREATIVE_CONTENT: u16 = 145;
     pub const ITEM_REGISTRY: u16 = 162;
     pub const UPDATE_ABILITIES: u16 = 187;

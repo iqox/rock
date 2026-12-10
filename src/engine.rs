@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{info, warn};
 
+use crate::bedrock::catalog::Catalog;
 use crate::bedrock::multiplayer::{
     PlayerSnapshot, encode_add_player, encode_animate, encode_destroy_block_particles,
     encode_move_player, encode_place_sound, encode_player_list_add, encode_player_list_remove,
@@ -106,6 +107,7 @@ pub struct UdpOutbound {
 /// Exclusive owner of transport, Bedrock sessions, and contiguous `World` (zero locks).
 pub struct Engine {
     config: Config,
+    catalog: &'static Catalog,
     world: World,
     peers: Slab<PeerSlot>,
     by_addr: HashMap<SocketAddr, PeerId>,
@@ -120,10 +122,11 @@ pub struct Engine {
 
 impl Engine {
     #[must_use]
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config, catalog: &'static Catalog) -> Self {
         let cap = config.max_peers.get();
         Self {
             config,
+            catalog,
             world: World::new(),
             peers: Slab::with_capacity(cap),
             by_addr: HashMap::with_capacity(cap),
@@ -163,6 +166,7 @@ impl Engine {
                         TransportKind::NetherNet,
                         self.config.level_name.as_str().to_owned(),
                         self.config.game_type,
+                        self.catalog,
                     ),
                 );
                 out.push(EngineOutput::PeerConnected {
@@ -392,6 +396,7 @@ impl Engine {
                             TransportKind::RakNet,
                             self.config.level_name.as_str().to_owned(),
                             self.config.game_type,
+                            self.catalog,
                         ),
                     );
                     out.push(EngineOutput::PeerConnected {
@@ -463,8 +468,32 @@ impl Engine {
                 SessionAction::BreakBlock { pos } => {
                     self.on_break_block(key, pos, now_ms, out);
                 }
-                SessionAction::PlaceBlock { pos, block } => {
-                    self.on_place_block(pos, block, now_ms, out);
+                SessionAction::PlaceBlock {
+                    pos,
+                    block,
+                    consume,
+                } => {
+                    if self.on_place_block(pos, block, now_ms, out)
+                        && consume
+                        && let Some(session) = self.sessions.get_mut(&key)
+                    {
+                        let mut scratch = Vec::with_capacity(2);
+                        session.consume_held_equipment(&mut scratch);
+                        for action in scratch {
+                            match action {
+                                SessionAction::SendBatch(bytes) => {
+                                    self.send_batch_to_peer(key, bytes, now_ms, out);
+                                }
+                                SessionAction::Broadcast(bytes) => {
+                                    self.broadcast_packets(Some(key), &[bytes], now_ms, out);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                SessionAction::Broadcast(bytes) => {
+                    self.broadcast_packets(Some(key), &[bytes], now_ms, out);
                 }
                 SessionAction::Chat { sender, message } => {
                     self.broadcast_chat(&format!("<{sender}> {message}"), now_ms, out);
@@ -560,19 +589,20 @@ impl Engine {
         block: BlockId,
         now_ms: u64,
         out: &mut Vec<EngineOutput>,
-    ) {
+    ) -> bool {
         let air = self.world.palette().air;
         if block == air || self.world.block_at(pos) != air {
-            return;
+            return false;
         }
         if self.world.set_block(pos, block).is_none() {
-            return;
+            return false;
         }
         encode_update_block(pos, block, &mut self.tx_scratch);
         let upd = self.tx_scratch.split().freeze();
         encode_place_sound(pos, block, &mut self.tx_scratch);
         let sfx = self.tx_scratch.split().freeze();
         self.broadcast_packets(None, &[upd, sfx], now_ms, out);
+        true
     }
 
     fn remove_session_and_notify(
@@ -822,7 +852,10 @@ mod tests {
         ID_OPEN_CONN_REP_1, ID_OPEN_CONN_REP_2, ID_OPEN_CONN_REQ_1, ID_OPEN_CONN_REQ_2,
         ID_UNCONNECTED_PING, ID_UNCONNECTED_PONG, MAGIC, Reliability,
     };
-    use crate::wire::{Reader, U24, write_rak_addr, write_string_var_u32, write_var_i32, write_var_u32};
+    use crate::wire::{
+        Reader, U24, write_rak_addr, write_string_var_u32, write_var_i32, write_var_u32,
+        write_var_u64,
+    };
 
     fn client_addr() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51234)
@@ -963,7 +996,10 @@ mod tests {
 
     #[test]
     fn two_players_sync_visibility_movement_block_edits_and_disconnect() {
-        let mut engine = Engine::new(Config::default());
+        let mut engine = Engine::new(
+            Config::default(),
+            Catalog::embedded().expect("embedded asset is valid"),
+        );
         let mut rx_a = spawn_nethernet_player(&mut engine, SessionId(1), "Alice", "1001");
         let _ = drain_packet_ids(&mut rx_a);
 
@@ -1045,9 +1081,193 @@ mod tests {
         assert!(b_after_quit.contains(&packet_id::PLAYER_LIST));
     }
 
+    fn use_item_place(x: i32, y: i32, z: i32, held_block_runtime_id: u32) -> Bytes {
+        pkt(packet_id::INVENTORY_TRANSACTION, |b| {
+            write_var_i32(b, 0);
+            b.put_u8(0);
+            write_var_u32(b, 2); // UseItem transaction
+            write_var_u32(b, 0); // no inventory actions
+            write_var_i32(b, 0); // action_type = click air on block
+            b.put_u8(0); // trigger type
+            write_var_i32(b, x);
+            write_var_i32(b, y);
+            write_var_i32(b, z);
+            b.put_u8(1); // face = up
+            write_var_i32(b, 0); // hotbar slot
+            b.put_u8(0); // hand
+            b.put_i16_le(745);
+            b.put_u16_le(64);
+            write_var_u32(b, 0);
+            b.put_u8(0);
+            write_var_u32(b, held_block_runtime_id);
+            write_var_u32(b, 0);
+            b.put_f32_le(0.0);
+            b.put_f32_le(0.0);
+            b.put_f32_le(0.0);
+            b.put_f32_le(0.0);
+            b.put_f32_le(0.0);
+            b.put_f32_le(0.0);
+            write_var_u32(b, 0);
+            b.put_u8(0);
+            b.put_u8(0);
+        })
+    }
+
+    #[test]
+    fn creative_pickup_then_placement_broadcasts_and_lies_are_rejected() {
+        let config = Config {
+            game_type: 1, // Creative
+            ..Config::default()
+        };
+        let catalog = Catalog::embedded().expect("embedded asset is valid");
+        let mut engine = Engine::new(config, catalog);
+        // First creative entry that places a real block.
+        let (creative_id, block_runtime_id) = catalog
+            .creative()
+            .iter()
+            .enumerate()
+            .find_map(|(pos, entry)| {
+                (entry.item.block_runtime_id != 0)
+                    .then_some((pos as u32 + 1, entry.item.block_runtime_id as u32))
+            })
+            .expect("catalog has at least one placeable block");
+
+        let post = BatchFraming {
+            prefix_0xfe: false,
+            compressed: true,
+        };
+        let mut out = Vec::new();
+        let mut rx_a = spawn_nethernet_player(&mut engine, SessionId(1), "Alice", "1001");
+        let _ = drain_packet_ids(&mut rx_a);
+
+        // Pressing E opens the inventory exactly once.
+        for _ in 0..2 {
+            let mut batch = BytesMut::new();
+            encode_batch(
+                &[pkt(packet_id::INTERACT, |b| {
+                    b.put_u8(6);
+                    write_var_u64(b, 0);
+                    b.put_u8(0);
+                })],
+                post,
+                None,
+                &mut batch,
+            )
+            .expect("enc");
+            engine.step(
+                EngineInput::NetherNetBatch {
+                    id: SessionId(1),
+                    bytes: batch.split().freeze(),
+                },
+                &mut out,
+            );
+        }
+        let a_after_open = drain_packet_ids(&mut rx_a);
+        assert_eq!(
+            a_after_open
+                .iter()
+                .filter(|id| **id == packet_id::CONTAINER_OPEN)
+                .count(),
+            1
+        );
+
+        let mut rx_b = spawn_nethernet_player(&mut engine, SessionId(2), "Bob", "1002");
+        let _ = drain_packet_ids(&mut rx_b);
+        let _ = drain_packet_ids(&mut rx_a);
+
+        // CraftCreative + Take moves a full block stack into hotbar slot 0.
+        let mut batch = BytesMut::new();
+        encode_batch(
+            &[pkt(packet_id::ITEM_STACK_REQUEST, |b| {
+                write_var_u32(b, 1);
+                write_var_i32(b, -9);
+                write_var_u32(b, 2);
+                write_var_u32(b, 12); // CraftCreative wire variant (id 14 - 2)
+                b.put_u8(14);
+                write_var_u32(b, creative_id);
+                b.put_u8(1);
+                write_var_u32(b, 0); // Take
+                b.put_u8(0);
+                b.put_u8(64);
+                b.put_u8(crate::bedrock::inventory::CONTAINER_CREATED_OUTPUT);
+                b.put_u8(0);
+                b.put_u8(crate::bedrock::inventory::CREATED_OUTPUT_SLOT);
+                b.put_i32_le(-9);
+                b.put_u8(crate::bedrock::inventory::CONTAINER_COMBINED_HOTBAR_AND_INVENTORY);
+                b.put_u8(0);
+                b.put_u8(0);
+                b.put_i32_le(0);
+                write_var_u32(b, 0);
+                b.put_i32_le(0);
+            })],
+            post,
+            None,
+            &mut batch,
+        )
+        .expect("enc");
+        engine.step(
+            EngineInput::NetherNetBatch {
+                id: SessionId(1),
+                bytes: batch.split().freeze(),
+            },
+            &mut out,
+        );
+        assert!(drain_packet_ids(&mut rx_a).contains(&packet_id::ITEM_STACK_RESPONSE));
+
+        // Placing the held block lands in the world and both players see it.
+        let mut batch = BytesMut::new();
+        encode_batch(
+            &[use_item_place(1, 2, 3, block_runtime_id)],
+            post,
+            None,
+            &mut batch,
+        )
+        .expect("enc");
+        engine.step(
+            EngineInput::NetherNetBatch {
+                id: SessionId(1),
+                bytes: batch.split().freeze(),
+            },
+            &mut out,
+        );
+        let a_after_place = drain_packet_ids(&mut rx_a);
+        let b_after_place = drain_packet_ids(&mut rx_b);
+        assert!(a_after_place.contains(&packet_id::UPDATE_BLOCK));
+        assert!(b_after_place.contains(&packet_id::UPDATE_BLOCK));
+        assert_eq!(
+            engine.world.block_at(BlockPos::new(1, 3, 3)),
+            BlockId(block_runtime_id)
+        );
+
+        // A client lying about its held block changes nothing (zero-trust placement).
+        let mut batch = BytesMut::new();
+        encode_batch(
+            &[use_item_place(4, 5, 6, block_runtime_id.wrapping_add(1))],
+            post,
+            None,
+            &mut batch,
+        )
+        .expect("enc");
+        engine.step(
+            EngineInput::NetherNetBatch {
+                id: SessionId(1),
+                bytes: batch.split().freeze(),
+            },
+            &mut out,
+        );
+        assert!(!drain_packet_ids(&mut rx_b).contains(&packet_id::UPDATE_BLOCK));
+        assert_eq!(
+            engine.world.block_at(BlockPos::new(4, 6, 6)),
+            engine.world.palette().air
+        );
+    }
+
     #[test]
     fn offline_ping_and_full_raknet_handshake_into_bedrock_settings() {
-        let mut engine = Engine::new(Config::default());
+        let mut engine = Engine::new(
+            Config::default(),
+            Catalog::embedded().expect("embedded asset is valid"),
+        );
         let addr = client_addr();
 
         let mut ping = BytesMut::new();
