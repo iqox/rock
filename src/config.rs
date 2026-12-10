@@ -75,7 +75,9 @@ pub struct Config {
     pub bind_addr: SocketAddr,
     pub motd: Motd,
     pub sub_motd: Motd,
+    pub level_name: Motd,
     pub gamemode: &'static str,
+    pub game_type: i32,
     pub max_peers: MaxPeers,
     pub server_guid: ServerGuid,
     pub protocol_version: u32,
@@ -88,9 +90,11 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 19132),
-            motd: Motd::new("rock Bedrock Server"),
+            motd: Motd::new("Rock Bedrock Server"),
             sub_motd: Motd::new("Pure Rust Sans-I/O"),
+            level_name: Motd::new("world"),
             gamemode: "Survival",
+            game_type: 0,
             max_peers: MaxPeers::new(NonZeroU16::MIN.saturating_add(19)),
             server_guid: ServerGuid(0x726F_636B_5F76_3031),
             protocol_version: 2259,

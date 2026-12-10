@@ -9,18 +9,37 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, Mtu};
+use crate::nethernet::SessionId;
 use crate::peer::{OpeningPeer, PeerAction, PeerEvent, PeerId, PeerSlot};
-use crate::raknet::{
-    self, OfflinePacket, OutgoingOffline, PROTOCOL_VERSION, PacketKind,
-};
+use crate::raknet::{self, OfflinePacket, OutgoingOffline, PROTOCOL_VERSION, PacketKind};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum TransportKind {
+    RakNet,
+    NetherNet,
+}
 
 pub enum EngineInput {
     UdpPacket {
         from: SocketAddr,
         bytes: Bytes,
         now_ms: u64,
+    },
+    NetherNetOpened {
+        id: SessionId,
+        network_id: u64,
+        addr: SocketAddr,
+        outbound: mpsc::Sender<Bytes>,
+    },
+    NetherNetBatch {
+        id: SessionId,
+        bytes: Bytes,
+    },
+    NetherNetClosed {
+        id: SessionId,
+        reason: &'static str,
     },
     Tick {
         now_ms: u64,
@@ -30,14 +49,26 @@ pub enum EngineInput {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum EngineOutput {
-    UdpSend { to: SocketAddr, bytes: Bytes },
-    PeerConnected {
-        id: PeerId,
-        addr: SocketAddr,
-        client_guid: i64,
+    UdpSend {
+        to: SocketAddr,
+        bytes: Bytes,
     },
-    PeerDisconnected { id: PeerId, reason: &'static str },
-    GameBatch { id: PeerId, bytes: Bytes },
+    PeerConnected {
+        transport: TransportKind,
+        peer: u64,
+        addr: SocketAddr,
+        meta: i64,
+    },
+    PeerDisconnected {
+        transport: TransportKind,
+        peer: u64,
+        reason: &'static str,
+    },
+    GameBatch {
+        transport: TransportKind,
+        peer: u64,
+        bytes: Bytes,
+    },
 }
 
 pub struct UdpOutbound {
@@ -50,6 +81,7 @@ pub struct Engine {
     config: Config,
     peers: Slab<PeerSlot>,
     by_addr: HashMap<SocketAddr, PeerId>,
+    nethernet_peers: HashMap<SessionId, mpsc::Sender<Bytes>>,
     tx_scratch: BytesMut,
     pong_scratch: String,
     actions: Vec<PeerAction>,
@@ -63,6 +95,7 @@ impl Engine {
             config,
             peers: Slab::with_capacity(cap),
             by_addr: HashMap::with_capacity(cap),
+            nethernet_peers: HashMap::with_capacity(cap),
             tx_scratch: BytesMut::with_capacity(2048),
             pong_scratch: String::with_capacity(192),
             actions: Vec::with_capacity(8),
@@ -71,13 +104,46 @@ impl Engine {
 
     #[must_use]
     pub fn online_count(&self) -> usize {
-        self.peers.iter().filter(|(_, p)| p.is_connected()).count()
+        let raknet = self.peers.iter().filter(|(_, p)| p.is_connected()).count();
+        raknet.saturating_add(self.nethernet_peers.len())
     }
 
     pub fn step(&mut self, input: EngineInput, out: &mut Vec<EngineOutput>) {
         match input {
             EngineInput::UdpPacket { from, bytes, now_ms } => {
                 self.on_udp(from, bytes, now_ms, out);
+            }
+            EngineInput::NetherNetOpened {
+                id,
+                network_id,
+                addr,
+                outbound,
+            } => {
+                self.nethernet_peers.insert(id, outbound);
+                out.push(EngineOutput::PeerConnected {
+                    transport: TransportKind::NetherNet,
+                    peer: id.0,
+                    addr,
+                    meta: network_id as i64,
+                });
+            }
+            EngineInput::NetherNetBatch { id, bytes } => {
+                if self.nethernet_peers.contains_key(&id) {
+                    out.push(EngineOutput::GameBatch {
+                        transport: TransportKind::NetherNet,
+                        peer: id.0,
+                        bytes,
+                    });
+                }
+            }
+            EngineInput::NetherNetClosed { id, reason } => {
+                if self.nethernet_peers.remove(&id).is_some() {
+                    out.push(EngineOutput::PeerDisconnected {
+                        transport: TransportKind::NetherNet,
+                        peer: id.0,
+                        reason,
+                    });
+                }
             }
             EngineInput::Tick { now_ms } => self.on_tick(now_ms, out),
             EngineInput::Shutdown => self.on_shutdown(out),
@@ -235,16 +301,26 @@ impl Engine {
     }
 
     fn on_shutdown(&mut self, out: &mut Vec<EngineOutput>) {
-        let active: Vec<(PeerId, SocketAddr)> = self
+        let active_raknet: Vec<(PeerId, SocketAddr)> = self
             .peers
             .iter()
             .map(|(k, p)| (PeerId(k), p.addr()))
             .collect();
-        for (id, addr) in active {
+        for (id, addr) in active_raknet {
             self.peers.remove(id.0);
             self.by_addr.remove(&addr);
             out.push(EngineOutput::PeerDisconnected {
-                id,
+                transport: TransportKind::RakNet,
+                peer: id.0 as u64,
+                reason: "server shutdown",
+            });
+        }
+        let active_nethernet: Vec<SessionId> = self.nethernet_peers.keys().copied().collect();
+        for id in active_nethernet {
+            self.nethernet_peers.remove(&id);
+            out.push(EngineOutput::PeerDisconnected {
+                transport: TransportKind::NetherNet,
+                peer: id.0,
                 reason: "server shutdown",
             });
         }
@@ -262,19 +338,28 @@ impl Engine {
                 PeerAction::SendUdp(bytes) => out.push(EngineOutput::UdpSend { to: addr, bytes }),
                 PeerAction::SessionOpened { client_guid } => {
                     out.push(EngineOutput::PeerConnected {
-                        id,
+                        transport: TransportKind::RakNet,
+                        peer: id.0 as u64,
                         addr,
-                        client_guid,
+                        meta: client_guid,
                     });
                 }
-                PeerAction::GameBatch(bytes) => out.push(EngineOutput::GameBatch { id, bytes }),
+                PeerAction::GameBatch(bytes) => out.push(EngineOutput::GameBatch {
+                    transport: TransportKind::RakNet,
+                    peer: id.0 as u64,
+                    bytes,
+                }),
                 PeerAction::Disconnected(reason) => disconnect_reason = Some(reason),
             }
         }
         if let Some(reason) = disconnect_reason {
             self.peers.remove(id.0);
             self.by_addr.remove(&addr);
-            out.push(EngineOutput::PeerDisconnected { id, reason });
+            out.push(EngineOutput::PeerDisconnected {
+                transport: TransportKind::RakNet,
+                peer: id.0 as u64,
+                reason,
+            });
         }
     }
 }
@@ -283,12 +368,14 @@ pub async fn run(
     mut engine: Engine,
     mut rx: mpsc::Receiver<EngineInput>,
     tx: mpsc::Sender<UdpOutbound>,
+    online_tx: watch::Sender<usize>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let start = Instant::now();
     let mut ticker = tokio::time::interval(TICK_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut outputs = Vec::with_capacity(16);
+    let mut last_online = 0usize;
 
     loop {
         tokio::select! {
@@ -296,6 +383,7 @@ pub async fn run(
                 if *shutdown.borrow() {
                     engine.step(EngineInput::Shutdown, &mut outputs);
                     forward_outputs(&outputs, &tx);
+                    let _ = online_tx.send(0);
                     outputs.clear();
                     break;
                 }
@@ -304,20 +392,31 @@ pub async fn run(
                 let now_ms = start.elapsed().as_millis() as u64;
                 engine.step(EngineInput::Tick { now_ms }, &mut outputs);
                 forward_outputs(&outputs, &tx);
+                sync_online(&engine, &mut last_online, &online_tx);
                 outputs.clear();
             }
             maybe_input = rx.recv() => {
                 let Some(input) = maybe_input else {
                     engine.step(EngineInput::Shutdown, &mut outputs);
                     forward_outputs(&outputs, &tx);
+                    let _ = online_tx.send(0);
                     outputs.clear();
                     break;
                 };
                 engine.step(input, &mut outputs);
                 forward_outputs(&outputs, &tx);
+                sync_online(&engine, &mut last_online, &online_tx);
                 outputs.clear();
             }
         }
+    }
+}
+
+fn sync_online(engine: &Engine, last_online: &mut usize, online_tx: &watch::Sender<usize>) {
+    let current = engine.online_count();
+    if current != *last_online {
+        *last_online = current;
+        let _ = online_tx.send(current);
     }
 }
 
@@ -336,17 +435,26 @@ fn forward_outputs(outputs: &[EngineOutput], tx: &mpsc::Sender<UdpOutbound>) {
                 }
             }
             EngineOutput::PeerConnected {
-                id,
+                transport,
+                peer,
                 addr,
-                client_guid,
+                meta,
             } => {
-                info!(peer_id = id.0, peer = %addr, client_guid, "raknet session established");
+                info!(?transport, peer, peer_addr = %addr, meta, "session established");
             }
-            EngineOutput::PeerDisconnected { id, reason } => {
-                info!(peer_id = id.0, reason, "raknet session closed");
+            EngineOutput::PeerDisconnected {
+                transport,
+                peer,
+                reason,
+            } => {
+                info!(?transport, peer, reason, "session closed");
             }
-            EngineOutput::GameBatch { id, bytes } => {
-                debug!(peer_id = id.0, len = bytes.len(), "game batch received");
+            EngineOutput::GameBatch {
+                transport,
+                peer,
+                bytes,
+            } => {
+                debug!(?transport, peer, len = bytes.len(), "game batch received");
             }
         }
     }
@@ -479,7 +587,8 @@ mod tests {
         let batch = Bytes::from_static(b"\xFE\x01\x02\x03");
         let out = step_udp(&mut engine, addr, wrap_reliable(3, 3, 3, batch.clone()), 70);
         assert!(out.contains(&EngineOutput::GameBatch {
-            id: PeerId(0),
+            transport: TransportKind::RakNet,
+            peer: 0,
             bytes: batch,
         }));
 
@@ -551,7 +660,8 @@ mod tests {
         raknet::encode_datagram(U24::new(2), std::slice::from_ref(&f0), &mut d0);
         let out0 = step_udp(&mut engine, addr, d0.freeze(), 4);
         assert!(out0.contains(&EngineOutput::GameBatch {
-            id: PeerId(0),
+            transport: TransportKind::RakNet,
+            peer: 0,
             bytes: Bytes::from_static(b"\xFEHELLO_WORLD"),
         }));
 
