@@ -13,7 +13,7 @@ use crate::bedrock::packet::{
 use crate::bedrock::{BatchFraming, PROTOCOL_VERSION};
 use crate::engine::TransportKind;
 
-const DEFAULT_SPAWN_POS: [f32; 3] = [0.5, 5.0, 0.5];
+const DEFAULT_SPAWN_POS: [f32; 3] = [0.5, -60.0, 0.5];
 const MAX_CHUNK_RADIUS: i32 = 16;
 
 pub struct AwaitingSettings;

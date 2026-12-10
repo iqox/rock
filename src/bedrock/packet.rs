@@ -39,9 +39,11 @@ fn flat_hashes() -> &'static FlatHashes {
     static HASHES: OnceLock<FlatHashes> = OnceLock::new();
     HASHES.get_or_init(|| {
         let empty = BTreeMap::new();
+        let mut bedrock_states = BTreeMap::new();
+        bedrock_states.insert("infiniburn_bit".to_owned(), NbtTag::Byte(0));
         FlatHashes {
             air: block_runtime_hash("minecraft:air", &empty),
-            bedrock: block_runtime_hash("minecraft:bedrock", &empty),
+            bedrock: block_runtime_hash("minecraft:bedrock", &bedrock_states),
             dirt: block_runtime_hash("minecraft:dirt", &empty),
             grass: block_runtime_hash("minecraft:grass_block", &empty),
         }
@@ -234,9 +236,9 @@ pub fn encode_start_game(
     write_var_i64(dst, entity_id);
     write_var_u64(dst, entity_id as u64);
     write_var_i32(dst, gamemode);
-    // Eye height = feet (5.0) + 1.62
+    // Eye height = feet (-60.0) + 1.62
     dst.put_f32_le(0.5);
-    dst.put_f32_le(6.62);
+    dst.put_f32_le(-58.38);
     dst.put_f32_le(0.5);
     dst.put_f32_le(0.0); // pitch
     dst.put_f32_le(0.0); // yaw
@@ -249,7 +251,7 @@ pub fn encode_start_game(
     dst.put_u8(0); // hardcore
     write_var_i32(dst, 2); // difficulty
     write_var_i32(dst, 0); // world_spawn x
-    write_var_i32(dst, 5); // world_spawn y
+    write_var_i32(dst, -60); // world_spawn y
     write_var_i32(dst, 0); // world_spawn z
     dst.put_u8(1); // achievements_disabled
     write_var_i32(dst, 0); // editor_world_type
@@ -368,15 +370,11 @@ pub fn encode_network_chunk_publisher_update(
     dst.put_u32_le(0); // saved_chunks empty
 }
 
-/// Encodes a flat Overworld chunk (`Y = -64..15`: bedrock/dirt/grass at `Y = 4`) using SubChunk v9.
+/// Encodes a canonical Bedrock 1.18+ flat chunk (`Y = -64`: bedrock, `-63..-62`: dirt, `-61`: grass).
 pub fn encode_flat_level_chunk(cx: i32, cz: i32, dst: &mut BytesMut) {
     let h = flat_hashes();
     let mut payload = BytesMut::with_capacity(1200);
-    write_solid_subchunk(&mut payload, -4, h.bedrock);
-    write_solid_subchunk(&mut payload, -3, h.dirt);
-    write_solid_subchunk(&mut payload, -2, h.dirt);
-    write_solid_subchunk(&mut payload, -1, h.dirt);
-    write_surface_subchunk(&mut payload, 0, h.air, h.bedrock, h.dirt, h.grass);
+    write_flat_subchunk(&mut payload, -4, h.air, h.bedrock, h.dirt, h.grass);
     payload.put_u8(0x01);
     write_var_i32(&mut payload, 1); // Plains biome ID
     for _ in 1..24 {
@@ -389,7 +387,7 @@ pub fn encode_flat_level_chunk(cx: i32, cz: i32, dst: &mut BytesMut) {
     write_var_i32(dst, cx);
     write_var_i32(dst, cz);
     write_var_i32(dst, 0); // Overworld
-    write_var_u32(dst, 5); // 5 subchunks
+    write_var_u32(dst, 1); // 1 subchunk (-4: Y = -64..-49)
     dst.put_u8(0); // sub_chunk_limit absent
     dst.put_u8(0); // cache_enabled = false
     write_var_u32(dst, 0); // blob_hashes empty
@@ -398,15 +396,7 @@ pub fn encode_flat_level_chunk(cx: i32, cz: i32, dst: &mut BytesMut) {
     dst.put_u8(0); // client_biome_update
 }
 
-fn write_solid_subchunk(dst: &mut BytesMut, sub_y: i8, block_hash: u32) {
-    dst.put_u8(9);
-    dst.put_u8(1);
-    dst.put_i8(sub_y);
-    dst.put_u8(0x01); // bits_per_index = 0, network = 1
-    write_var_i32(dst, block_hash as i32);
-}
-
-fn write_surface_subchunk(
+fn write_flat_subchunk(
     dst: &mut BytesMut,
     sub_y: i8,
     air: u32,
@@ -425,8 +415,8 @@ fn write_surface_subchunk(
             for y in 0..16usize {
                 let pal: u32 = match y {
                     0 => 1,
-                    1..=3 => 2,
-                    4 => 3,
+                    1..=2 => 2,
+                    3 => 3,
                     _ => 0,
                 };
                 let block_idx = (x << 8) | (z << 4) | y;

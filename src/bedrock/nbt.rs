@@ -15,6 +15,7 @@ pub enum NbtEncoding {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum NbtTag {
+    Byte(i8),
     String(String),
     List(Vec<NbtTag>),
     Compound(BTreeMap<String, NbtTag>),
@@ -24,6 +25,7 @@ impl NbtTag {
     #[must_use]
     pub const fn tag_id(&self) -> u8 {
         match self {
+            Self::Byte(_) => 1,
             Self::String(_) => 8,
             Self::List(_) => 9,
             Self::Compound(_) => 10,
@@ -52,6 +54,7 @@ fn encode_payload(
         return Err(BedrockError::NbtDepthExceeded);
     }
     match tag {
+        NbtTag::Byte(v) => dst.put_i8(*v),
         NbtTag::String(s) => write_nbt_string(dst, enc, s),
         NbtTag::List(items) => {
             let elem_id = items.first().map_or(0, NbtTag::tag_id);
@@ -133,6 +136,12 @@ mod tests {
         expected_bytes.extend_from_slice(&[10, 6, 0, b's', b't', b'a', b't', b'e', b's', 0, 0]);
         assert_eq!(block_runtime_hash("minecraft:air", &empty), fnv1a_32(&expected_bytes));
         assert_eq!(block_runtime_hash("minecraft:unknown", &empty), 0xFFFF_FFFE);
+
+        let mut bedrock_states = BTreeMap::new();
+        bedrock_states.insert("infiniburn_bit".to_owned(), NbtTag::Byte(0));
+        let bedrock_with_state = block_runtime_hash("minecraft:bedrock", &bedrock_states);
+        assert_ne!(bedrock_with_state, block_runtime_hash("minecraft:bedrock", &empty));
+        assert_ne!(bedrock_with_state, block_runtime_hash("minecraft:air", &empty));
 
         let mut deep = NbtTag::String("leaf".into());
         for _ in 0..=MAX_NBT_DEPTH {
