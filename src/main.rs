@@ -12,6 +12,7 @@ mod nethernet;
 mod peer;
 mod raknet;
 mod wire;
+mod world;
 
 use tokio::sync::{mpsc, watch};
 use tracing::info;

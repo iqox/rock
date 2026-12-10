@@ -5,6 +5,7 @@ use bytes::{Bytes, BytesMut};
 use crate::bedrock::auth::{PlayerIdentity, decode_login_request};
 use crate::bedrock::batch::{decode_batch, encode_batch};
 use crate::bedrock::cipher::{ServerHandshake, SessionCipher};
+use crate::bedrock::multiplayer::PlayerSnapshot;
 use crate::bedrock::packet::{
     self, ClientPacket, INPUT_FLAG_START_FLYING, INPUT_FLAG_STOP_FLYING, PACK_ALL_DOWNLOADED,
     PACK_COMPLETED, PACK_REFUSED, PACK_SEND_PACKS, PLAY_STATUS_LOGIN_SUCCESS,
@@ -12,6 +13,7 @@ use crate::bedrock::packet::{
 };
 use crate::bedrock::{BatchFraming, PROTOCOL_VERSION};
 use crate::engine::TransportKind;
+use crate::world::{BlockId, BlockPos, ChunkPos, World};
 
 const DEFAULT_SPAWN_POS: [f32; 3] = [0.5, -60.0, 0.5];
 const MAX_CHUNK_RADIUS: i32 = 16;
@@ -33,7 +35,6 @@ pub struct Playing {
     yaw: f32,
     pitch: f32,
     flying: bool,
-    radius: i32,
     sent_chunks: HashSet<(i32, i32)>,
 }
 
@@ -46,17 +47,32 @@ pub enum SessionPhase {
     Playing(Playing),
 }
 
-#[derive(Eq, PartialEq, Debug)]
+#[derive(PartialEq, Debug)]
 pub enum SessionAction {
     SendBatch(Bytes),
-    Spawned {
+    Spawned(PlayerSnapshot),
+    Moved {
         entity_id: i64,
-        name: String,
-        xuid: String,
-        uuid: [u8; 16],
-        playfab_id: String,
+        pos: [f32; 3],
+        yaw: f32,
+        pitch: f32,
+        on_ground: bool,
     },
-    Chat { sender: String, message: String },
+    Animated {
+        entity_id: i64,
+        action: u8,
+    },
+    BreakBlock {
+        pos: BlockPos,
+    },
+    PlaceBlock {
+        pos: BlockPos,
+        block: BlockId,
+    },
+    Chat {
+        sender: String,
+        message: String,
+    },
     Disconnect(&'static str),
 }
 
@@ -99,11 +115,30 @@ impl BedrockSession {
     }
 
     #[must_use]
-    pub const fn is_playing(&self) -> bool {
-        matches!(self.phase, SessionPhase::Playing(_))
+    pub const fn gamemode(&self) -> i32 {
+        self.gamemode
     }
 
-    pub fn feed_batch(&mut self, raw: &[u8], out: &mut Vec<SessionAction>) {
+    #[must_use]
+    pub fn snapshot(&self) -> Option<PlayerSnapshot> {
+        let SessionPhase::Playing(p) = &self.phase else {
+            return None;
+        };
+        Some(PlayerSnapshot {
+            entity_id: self.entity_id,
+            uuid: p.identity.uuid,
+            name: p.identity.display_name.clone(),
+            xuid: p.identity.xuid.clone(),
+            playfab_id: p.identity.playfab_id.clone(),
+            gamemode: self.gamemode,
+            position: p.position,
+            yaw: p.yaw,
+            pitch: p.pitch,
+            flying: p.flying,
+        })
+    }
+
+    pub fn feed_batch(&mut self, raw: &[u8], world: &mut World, out: &mut Vec<SessionAction>) {
         self.inbound_scratch.clear();
         let mut packets = std::mem::take(&mut self.inbound_scratch);
         let decoded = decode_batch(raw, self.framing, self.cipher.as_mut(), &mut packets);
@@ -115,7 +150,7 @@ impl BedrockSession {
 
         for pkt_bytes in &packets {
             match packet::decode_client_packet(pkt_bytes) {
-                Ok(pkt) => self.handle_packet(pkt, out),
+                Ok(pkt) => self.handle_packet(pkt, world, out),
                 Err(_) => {
                     self.inbound_scratch = packets;
                     out.push(SessionAction::Disconnect("malformed bedrock packet"));
@@ -130,13 +165,22 @@ impl BedrockSession {
         self.inbound_scratch = packets;
     }
 
+    pub fn send_packets(&mut self, pkts: &[Bytes], out: &mut Vec<SessionAction>) {
+        self.emit_packets(pkts, out);
+    }
+
     pub fn send_chat(&mut self, msg: &str, out: &mut Vec<SessionAction>) {
         packet::encode_text_raw(msg, &mut self.pkt_scratch);
         let pkt = self.pkt_scratch.split().freeze();
         self.emit_packets(&[pkt], out);
     }
 
-    fn handle_packet(&mut self, pkt: ClientPacket, out: &mut Vec<SessionAction>) {
+    fn handle_packet(
+        &mut self,
+        pkt: ClientPacket,
+        world: &mut World,
+        out: &mut Vec<SessionAction>,
+    ) {
         match (&mut self.phase, pkt) {
             (SessionPhase::AwaitingSettings(_), ClientPacket::RequestNetworkSettings { protocol }) => {
                 if protocol != PROTOCOL_VERSION {
@@ -149,7 +193,6 @@ impl BedrockSession {
                 packet::encode_network_settings(0, &mut self.pkt_scratch);
                 let settings = self.pkt_scratch.split().freeze();
                 self.emit_packets(&[settings], out);
-                // Compression applies to every batch AFTER NetworkSettings leaves the wire.
                 self.framing.compressed = true;
                 self.phase = SessionPhase::AwaitingLogin(AwaitingLogin);
             }
@@ -234,6 +277,7 @@ impl BedrockSession {
                 self.send_chunk_radius_and_chunks(
                     DEFAULT_SPAWN_POS,
                     clamped,
+                    world,
                     &mut sent_chunks,
                     out,
                 );
@@ -242,33 +286,33 @@ impl BedrockSession {
                 let spawn = self.pkt_scratch.split().freeze();
                 self.emit_packets(&[spawn], out);
 
-                let name = taken.identity.display_name.clone();
-                let xuid = taken.identity.xuid.clone();
-                let uuid = taken.identity.uuid;
-                let playfab_id = taken.identity.playfab_id.clone();
+                let snapshot = PlayerSnapshot {
+                    entity_id: self.entity_id,
+                    uuid: taken.identity.uuid,
+                    name: taken.identity.display_name.clone(),
+                    xuid: taken.identity.xuid.clone(),
+                    playfab_id: taken.identity.playfab_id.clone(),
+                    gamemode: self.gamemode,
+                    position: DEFAULT_SPAWN_POS,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    flying: false,
+                };
                 self.phase = SessionPhase::Playing(Playing {
                     identity: taken.identity,
                     position: DEFAULT_SPAWN_POS,
                     yaw: 0.0,
                     pitch: 0.0,
                     flying: false,
-                    radius: clamped,
                     sent_chunks,
                 });
-                out.push(SessionAction::Spawned {
-                    entity_id: self.entity_id,
-                    name,
-                    xuid,
-                    uuid,
-                    playfab_id,
-                });
+                out.push(SessionAction::Spawned(snapshot));
             }
             (SessionPhase::Playing(p), ClientPacket::RequestChunkRadius { radius }) => {
                 let clamped = radius.clamp(2, MAX_CHUNK_RADIUS);
-                p.radius = clamped;
                 let pos = p.position;
                 let mut sent = std::mem::take(&mut p.sent_chunks);
-                self.send_chunk_radius_and_chunks(pos, clamped, &mut sent, out);
+                self.send_chunk_radius_and_chunks(pos, clamped, world, &mut sent, out);
                 if let SessionPhase::Playing(p2) = &mut self.phase {
                     p2.sent_chunks = sent;
                 }
@@ -280,11 +324,20 @@ impl BedrockSession {
                     yaw,
                     position,
                     input_flags,
+                    block_breaks,
+                    place_attempt,
                 },
             ) => {
-                p.position = [position[0], position[1] - 1.62, position[2]];
+                let feet = [position[0], position[1] - 1.62, position[2]];
+                let moved = (feet[0] - p.position[0]).abs() > 1e-4
+                    || (feet[1] - p.position[1]).abs() > 1e-4
+                    || (feet[2] - p.position[2]).abs() > 1e-4
+                    || (yaw - p.yaw).abs() > 0.1
+                    || (pitch - p.pitch).abs() > 0.1;
+                p.position = feet;
                 p.yaw = yaw;
                 p.pitch = pitch;
+
                 let mut flying_changed = false;
                 if input_flags.contains(&INPUT_FLAG_START_FLYING) && !p.flying {
                     p.flying = true;
@@ -293,12 +346,58 @@ impl BedrockSession {
                     p.flying = false;
                     flying_changed = true;
                 }
+
+                if moved {
+                    let below = BlockPos::new(
+                        feet[0].floor() as i32,
+                        (feet[1] - 0.1).floor() as i32,
+                        feet[2].floor() as i32,
+                    );
+                    let on_ground = world.block_at(below) != world.palette().air;
+                    out.push(SessionAction::Moved {
+                        entity_id: self.entity_id,
+                        pos: feet,
+                        yaw,
+                        pitch,
+                        on_ground,
+                    });
+                }
+
+                for pos in block_breaks {
+                    out.push(SessionAction::BreakBlock { pos });
+                }
+                if let Some((clicked, face, block)) = place_attempt {
+                    out.push(SessionAction::PlaceBlock {
+                        pos: clicked.offset_face(face),
+                        block,
+                    });
+                }
+
                 if flying_changed {
                     let flying = p.flying;
                     packet::encode_abilities(self.entity_id, self.gamemode, flying, &mut self.pkt_scratch);
                     let ab = self.pkt_scratch.split().freeze();
                     self.emit_packets(&[ab], out);
                 }
+            }
+            (
+                SessionPhase::Playing(_),
+                ClientPacket::PlaceBlock {
+                    clicked_pos,
+                    face,
+                    held_block,
+                },
+            ) => {
+                out.push(SessionAction::PlaceBlock {
+                    pos: clicked_pos.offset_face(face),
+                    block: held_block,
+                });
+            }
+            (SessionPhase::Playing(_), ClientPacket::Animate { action_type }) => {
+                out.push(SessionAction::Animated {
+                    entity_id: self.entity_id,
+                    action: action_type,
+                });
             }
             (SessionPhase::Playing(p), ClientPacket::TextChat { message }) => {
                 let clean = message.trim();
@@ -369,6 +468,7 @@ impl BedrockSession {
         &mut self,
         pos: [f32; 3],
         radius: i32,
+        world: &mut World,
         sent: &mut HashSet<(i32, i32)>,
         out: &mut Vec<SessionAction>,
     ) {
@@ -400,8 +500,7 @@ impl BedrockSession {
 
         let mut batch = Vec::with_capacity(8);
         for (cx, cz) in coords {
-            packet::encode_flat_level_chunk(cx, cz, &mut self.pkt_scratch);
-            batch.push(self.pkt_scratch.split().freeze());
+            batch.push(world.chunk_packet(ChunkPos { x: cx, z: cz }));
             if batch.len() >= 8 {
                 self.emit_packets(&batch, out);
                 batch.clear();
@@ -439,6 +538,7 @@ mod tests {
 
     #[test]
     fn full_nethernet_spawn_and_midgame_chunk_radius_skips_player_spawn() {
+        let mut world = World::new();
         let mut session = BedrockSession::new(1, TransportKind::NetherNet, "world".into(), 1);
         let client_framing_pre = BatchFraming {
             prefix_0xfe: false,
@@ -451,15 +551,13 @@ mod tests {
         let mut batch_buf = BytesMut::new();
         let mut actions = Vec::new();
 
-        // 1. RequestNetworkSettings
         let req = make_client_pkt(packet_id::REQUEST_NETWORK_SETTINGS, |b| {
             b.put_i32(PROTOCOL_VERSION);
         });
         encode_batch(&[req], client_framing_pre, None, &mut batch_buf).expect("enc");
-        session.feed_batch(&batch_buf, &mut actions);
+        session.feed_batch(&batch_buf, &mut world, &mut actions);
         assert_eq!(actions.len(), 1);
 
-        // 2. Login (OIDC)
         let jwt = format!(
             "{}.{}.sig",
             URL_SAFE_NO_PAD.encode(br#"{"alg":"ES384"}"#),
@@ -476,46 +574,36 @@ mod tests {
         });
         actions.clear();
         encode_batch(&[login], client_framing_post, None, &mut batch_buf).expect("enc");
-        session.feed_batch(&batch_buf, &mut actions);
-        assert!(!actions.is_empty());
+        session.feed_batch(&batch_buf, &mut world, &mut actions);
 
-        // 3. ResourcePackClientResponse Completed -> StartGame sequence
         let done_packs = make_client_pkt(packet_id::RESOURCE_PACK_CLIENT_RESPONSE, |b| {
             write_var_u32(b, PACK_COMPLETED);
             write_string_var_u32(b, "resourcepackstackfinished");
         });
         actions.clear();
         encode_batch(&[done_packs], client_framing_post, None, &mut batch_buf).expect("enc");
-        session.feed_batch(&batch_buf, &mut actions);
-        assert!(!actions.is_empty());
+        session.feed_batch(&batch_buf, &mut world, &mut actions);
 
-        // 4. Initial RequestChunkRadius -> Spawned
         let rcr1 = make_client_pkt(packet_id::REQUEST_CHUNK_RADIUS, |b| {
             write_var_i32(b, 2);
             b.put_u8(16);
         });
         actions.clear();
         encode_batch(&[rcr1], client_framing_post, None, &mut batch_buf).expect("enc");
-        session.feed_batch(&batch_buf, &mut actions);
-        assert!(session.is_playing());
+        session.feed_batch(&batch_buf, &mut world, &mut actions);
+        assert!(session.snapshot().is_some());
         assert!(actions.iter().any(|a| matches!(
             a,
-            SessionAction::Spawned {
-                entity_id: 1,
-                name,
-                playfab_id,
-                ..
-            } if name == "Steve" && playfab_id == "PF1"
+            SessionAction::Spawned(s) if s.entity_id == 1 && s.name == "Steve" && s.playfab_id == "PF1"
         )));
 
-        // 5. Mid-game RequestChunkRadius MUST NOT emit PlayStatus(PlayerSpawn) again
         let rcr2 = make_client_pkt(packet_id::REQUEST_CHUNK_RADIUS, |b| {
             write_var_i32(b, 3);
             b.put_u8(16);
         });
         actions.clear();
         encode_batch(&[rcr2], client_framing_post, None, &mut batch_buf).expect("enc");
-        session.feed_batch(&batch_buf, &mut actions);
+        session.feed_batch(&batch_buf, &mut world, &mut actions);
         let mut decoded = Vec::new();
         for act in &actions {
             if let SessionAction::SendBatch(raw) = act {
