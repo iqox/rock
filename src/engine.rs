@@ -789,7 +789,7 @@ pub async fn run(
                 if *shutdown.borrow() {
                     engine.step(EngineInput::Shutdown, &mut outputs);
                     dispatch_outputs(&mut outputs, &io_store, &mut saves).await;
-                    forward_outputs(&outputs, &tx);
+                    forward_outputs(&outputs, &tx).await;
                     let _ = online_tx.send(0);
                     outputs.clear();
                     break;
@@ -799,7 +799,7 @@ pub async fn run(
                 let now_ms = start.elapsed().as_millis() as u64;
                 engine.step(EngineInput::Tick { now_ms }, &mut outputs);
                 dispatch_outputs(&mut outputs, &io_store, &mut saves).await;
-                forward_outputs(&outputs, &tx);
+                forward_outputs(&outputs, &tx).await;
                 sync_online(&engine, &mut last_online, &online_tx);
                 outputs.clear();
             }
@@ -807,14 +807,14 @@ pub async fn run(
                 let Some(input) = maybe_input else {
                     engine.step(EngineInput::Shutdown, &mut outputs);
                     dispatch_outputs(&mut outputs, &io_store, &mut saves).await;
-                    forward_outputs(&outputs, &tx);
+                    forward_outputs(&outputs, &tx).await;
                     let _ = online_tx.send(0);
                     outputs.clear();
                     break;
                 };
                 engine.step(input, &mut outputs);
                 dispatch_outputs(&mut outputs, &io_store, &mut saves).await;
-                forward_outputs(&outputs, &tx);
+                forward_outputs(&outputs, &tx).await;
                 sync_online(&engine, &mut last_online, &online_tx);
                 outputs.clear();
             }
@@ -914,18 +914,22 @@ fn sync_online(engine: &Engine, last_online: &mut usize, online_tx: &watch::Send
     }
 }
 
-fn forward_outputs(outputs: &[EngineOutput], tx: &mpsc::Sender<UdpOutbound>) {
+/// Forwards transport-bound outputs. Awaiting `send` (instead of `try_send`) applies
+/// backpressure to the engine loop: a spawn flood slows the tick rather than silently
+/// dropping reliable datagrams the peer layer would never retransmit.
+async fn forward_outputs(outputs: &[EngineOutput], tx: &mpsc::Sender<UdpOutbound>) {
     for output in outputs {
         match output {
             EngineOutput::UdpSend { to, bytes } => {
                 if tx
-                    .try_send(UdpOutbound {
+                    .send(UdpOutbound {
                         to: *to,
                         bytes: bytes.clone(),
                     })
+                    .await
                     .is_err()
                 {
-                    warn!(peer = %to, "outbound UDP channel full, dropping datagram");
+                    warn!(peer = %to, "udp edge stopped, dropping datagram");
                 }
             }
             EngineOutput::PeerConnected {
@@ -957,6 +961,7 @@ fn forward_outputs(outputs: &[EngineOutput], tx: &mpsc::Sender<UdpOutbound>) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv4Addr};
 
     use base64::Engine as _;
@@ -968,10 +973,10 @@ mod tests {
     use crate::bedrock::packet::PACK_COMPLETED;
     use crate::bedrock::{BatchFraming, PacketHeader, packet_id};
     use crate::raknet::{
-        DATAGRAM_VALID, Frame, ID_CONNECTED_PING, ID_CONNECTED_PONG, ID_CONN_REQUEST,
-        ID_CONN_REQUEST_ACCEPTED, ID_DISCONNECT_NOTIFICATION, ID_NEW_INCOMING_CONN,
-        ID_OPEN_CONN_REP_1, ID_OPEN_CONN_REP_2, ID_OPEN_CONN_REQ_1, ID_OPEN_CONN_REQ_2,
-        ID_UNCONNECTED_PING, ID_UNCONNECTED_PONG, MAGIC, Reliability,
+        AckRecord, SplitMeta, DATAGRAM_VALID, Frame, ID_CONNECTED_PING, ID_CONNECTED_PONG,
+        ID_CONN_REQUEST, ID_CONN_REQUEST_ACCEPTED, ID_DISCONNECT_NOTIFICATION,
+        ID_NEW_INCOMING_CONN, ID_OPEN_CONN_REP_1, ID_OPEN_CONN_REP_2, ID_OPEN_CONN_REQ_1,
+        ID_OPEN_CONN_REQ_2, ID_UNCONNECTED_PING, ID_UNCONNECTED_PONG, MAGIC, Reliability,
     };
     use crate::wire::{
         Reader, U24, write_rak_addr, write_string_var_u32, write_var_i32, write_var_u32,
@@ -1235,6 +1240,148 @@ mod tests {
     }
 
     #[test]
+    fn post_spawn_client_storm_from_two_players_stays_alive() {
+        let config = Config {
+            game_type: 1, // Creative
+            ..Config::default()
+        };
+        let catalog = Catalog::embedded().expect("embedded asset is valid");
+        let mut engine = Engine::new(config, catalog);
+        let (creative_id, block_runtime_id) = catalog
+            .creative()
+            .iter()
+            .enumerate()
+            .find_map(|(pos, entry)| {
+                (entry.item.block_runtime_id != 0)
+                    .then_some((pos as u32 + 1, entry.item.block_runtime_id as u32))
+            })
+            .expect("placeable creative entry");
+
+        let post = BatchFraming {
+            prefix_0xfe: false,
+            compressed: true,
+        };
+        let mut out = Vec::new();
+        let mut rx_a = spawn_nethernet_player(&mut engine, SessionId(1), "Alice", "1001");
+        let mut rx_b = spawn_nethernet_player(&mut engine, SessionId(2), "Bob", "1002");
+        let _ = drain_packet_ids(&mut rx_a);
+        let _ = drain_packet_ids(&mut rx_b);
+
+        let mut queue = |engine: &mut Engine, id: SessionId, pkts: &[Bytes]| {
+            let mut batch = BytesMut::new();
+            encode_batch(pkts, post, None, &mut batch).expect("enc");
+            engine.step(
+                EngineInput::NetherNetBatch {
+                    id,
+                    bytes: batch.split().freeze(),
+                },
+                &mut out,
+            );
+        };
+
+        for id in [SessionId(1), SessionId(2)] {
+            queue(
+                &mut engine,
+                id,
+                &[
+                    pkt(packet_id::SET_LOCAL_PLAYER_AS_INITIALISED, |b| {
+                        write_var_u64(b, 1);
+                    }),
+                    pkt(packet_id::INTERACT, |b| {
+                        b.put_u8(6);
+                        write_var_u64(b, 0);
+                        b.put_u8(0);
+                    }),
+                    pkt(packet_id::ITEM_STACK_REQUEST, |b| {
+                        write_var_u32(b, 1);
+                        write_var_i32(b, -1);
+                        write_var_u32(b, 2);
+                        write_var_u32(b, 12);
+                        b.put_u8(14);
+                        write_var_u32(b, creative_id);
+                        b.put_u8(1);
+                        write_var_u32(b, 0);
+                        b.put_u8(0);
+                        b.put_u8(64);
+                        b.put_u8(crate::bedrock::inventory::CONTAINER_CREATED_OUTPUT);
+                        b.put_u8(0);
+                        b.put_u8(crate::bedrock::inventory::CREATED_OUTPUT_SLOT);
+                        b.put_i32_le(-1);
+                        b.put_u8(
+                            crate::bedrock::inventory::CONTAINER_COMBINED_HOTBAR_AND_INVENTORY,
+                        );
+                        b.put_u8(0);
+                        b.put_u8(0);
+                        b.put_i32_le(0);
+                        write_var_u32(b, 0);
+                        b.put_i32_le(0);
+                    }),
+                    pkt(packet_id::MOB_EQUIPMENT, |b| {
+                        write_var_u64(b, 1);
+                        b.put_i16_le(0);
+                        b.put_u16_le(0);
+                        write_var_u32(b, 0);
+                        b.put_u8(0);
+                        write_var_u32(b, 0);
+                        write_var_u32(b, 0);
+                        b.put_u8(0);
+                        b.put_u8(0);
+                        b.put_u8(0);
+                    }),
+                ],
+            );
+        }
+        let a_storm = drain_packet_ids(&mut rx_a);
+        let b_storm = drain_packet_ids(&mut rx_b);
+        assert!(a_storm.contains(&packet_id::CONTAINER_OPEN));
+        assert!(b_storm.contains(&packet_id::CONTAINER_OPEN));
+        assert!(a_storm.contains(&packet_id::ITEM_STACK_RESPONSE));
+        assert!(b_storm.contains(&packet_id::ITEM_STACK_RESPONSE));
+        assert!(a_storm.contains(&packet_id::MOB_EQUIPMENT));
+        assert!(b_storm.contains(&packet_id::MOB_EQUIPMENT));
+
+        // Both players place blocks with their held stacks.
+        queue(
+            &mut engine,
+            SessionId(1),
+            &[use_item_place(1, 2, 3, block_runtime_id)],
+        );
+        queue(
+            &mut engine,
+            SessionId(2),
+            &[use_item_place(11, 12, 13, block_runtime_id)],
+        );
+        let a_final = drain_packet_ids(&mut rx_a);
+        let b_final = drain_packet_ids(&mut rx_b);
+        assert!(a_final.contains(&packet_id::UPDATE_BLOCK));
+        assert!(b_final.contains(&packet_id::UPDATE_BLOCK));
+        assert_eq!(
+            engine.world.block_at(BlockPos::new(1, 3, 3)),
+            BlockId(block_runtime_id)
+        );
+        assert_eq!(
+            engine.world.block_at(BlockPos::new(11, 13, 13)),
+            BlockId(block_runtime_id)
+        );
+
+        // Close the inventory on both sessions.
+        for id in [SessionId(1), SessionId(2)] {
+            queue(
+                &mut engine,
+                id,
+                &[pkt(packet_id::CONTAINER_CLOSE, |b| {
+                    b.put_u8(0);
+                    b.put_u8(0xff);
+                    b.put_u8(0);
+                })],
+            );
+        }
+        let _ = drain_packet_ids(&mut rx_a);
+        let _ = drain_packet_ids(&mut rx_b);
+        assert_eq!(engine.online_count(), 2);
+    }
+
+    #[test]
     fn creative_pickup_then_placement_broadcasts_and_lies_are_rejected() {
         let config = Config {
             game_type: 1, // Creative
@@ -1381,6 +1528,457 @@ mod tests {
             engine.world.block_at(BlockPos::new(4, 6, 6)),
             engine.world.palette().air
         );
+    }
+
+    /// Synthetic RakNet client driving the real UDP edge: offline handshake,
+    /// reliability framing with ACKs + RTO retransmission, split reassembly and
+    /// Bedrock batch decoding.
+    struct UdpRakClient {
+        sock: tokio::net::UdpSocket,
+        server: SocketAddr,
+        seq: u32,
+        rel: u32,
+        order: u32,
+        compressed: bool,
+        splits: HashMap<u16, (u32, Vec<Option<Bytes>>)>,
+        unacked: BTreeMap<u32, (std::time::Instant, Bytes)>,
+    }
+
+    impl UdpRakClient {
+        async fn connect(server: SocketAddr, guid: i64) -> Self {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("client bind");
+            let mut client = Self {
+                sock,
+                server,
+                seq: 0,
+                rel: 0,
+                order: 0,
+                compressed: false,
+                splits: HashMap::new(),
+                unacked: BTreeMap::new(),
+            };
+
+            let mut ocr1 = BytesMut::new();
+            ocr1.put_u8(ID_OPEN_CONN_REQ_1);
+            ocr1.put_slice(&MAGIC);
+            ocr1.put_u8(PROTOCOL_VERSION);
+            ocr1.resize(1372, 0);
+            client.sock.send_to(&ocr1, server).await.expect("ocr1");
+            client.wait_for_reply(ID_OPEN_CONN_REP_1).await;
+
+            let mut ocr2 = BytesMut::new();
+            ocr2.put_u8(ID_OPEN_CONN_REQ_2);
+            ocr2.put_slice(&MAGIC);
+            write_rak_addr(&mut ocr2, server);
+            ocr2.put_u16(1400);
+            ocr2.put_i64(guid);
+            client.sock.send_to(&ocr2, server).await.expect("ocr2");
+            client.wait_for_reply(ID_OPEN_CONN_REP_2).await;
+
+            let request = pkt(u16::from(ID_CONN_REQUEST), |b| {
+                b.put_i64(guid);
+                b.put_i64(1);
+                b.put_u8(0);
+            });
+            client.send_reliable(request).await;
+            client.pump(300, 64).await;
+            let incoming = pkt(u16::from(ID_NEW_INCOMING_CONN), |b| {
+                write_rak_addr(b, server);
+                for _ in 0..20 {
+                    write_rak_addr(b, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+                }
+                b.put_i64(1);
+                b.put_i64(2);
+            });
+            client.send_reliable(incoming).await;
+            client
+        }
+
+        async fn wait_for_reply(&mut self, reply_id: u8) {
+            let mut buf = [0u8; 2048];
+            for _ in 0..50 {
+                let Ok(Ok((_, _))) =
+                    tokio::time::timeout(Duration::from_millis(200), self.sock.recv_from(&mut buf))
+                        .await
+                else {
+                    continue;
+                };
+                if buf[0] == reply_id {
+                    return;
+                }
+            }
+            panic!("never received reply {reply_id:#x}");
+        }
+
+        async fn send_reliable(&mut self, payload: Bytes) {
+            let frame = Frame {
+                reliability: Reliability::ReliableOrdered,
+                reliable_index: Some(U24::new(self.rel)),
+                sequence_index: None,
+                order: Some((U24::new(self.order), 0)),
+                split: None,
+                payload,
+            };
+            self.rel = self.rel.wrapping_add(1);
+            self.order = self.order.wrapping_add(1);
+            let seq = self.seq;
+            self.seq = self.seq.wrapping_add(1);
+            let mut buf = BytesMut::new();
+            raknet::encode_datagram(U24::new(seq), &[frame], &mut buf);
+            let datagram = buf.split().freeze();
+            self.unacked
+                .insert(seq, (std::time::Instant::now(), datagram.clone()));
+            self.sock.send_to(&datagram, self.server).await.expect("send");
+        }
+
+        /// Server ACKs retire pending sends; anything older than the RTO goes out again,
+        /// exactly like a real client under burst loss.
+        async fn retire_and_retransmit(&mut self, acked: &[AckRecord]) {
+            for record in acked {
+                match *record {
+                    AckRecord::Single(seq) => {
+                        self.unacked.remove(&seq.as_u32());
+                    }
+                    AckRecord::Range(min, max) => {
+                        let seqs: Vec<u32> = self
+                            .unacked
+                            .range(min.as_u32()..=max.as_u32())
+                            .map(|(seq, _)| *seq)
+                            .collect();
+                        for seq in seqs {
+                            self.unacked.remove(&seq);
+                        }
+                    }
+                }
+            }
+            let now = std::time::Instant::now();
+            let due: Vec<Bytes> = self
+                .unacked
+                .iter()
+                .filter(|(_, (sent_at, _))| now.duration_since(*sent_at) >= Duration::from_millis(400))
+                .map(|(_, (_, bytes))| bytes.clone())
+                .collect();
+            for datagram in due {
+                self.sock.send_to(&datagram, self.server).await.expect("retransmit");
+            }
+        }
+
+        fn absorb_split(&mut self, meta: SplitMeta, part: Bytes) -> Option<Bytes> {
+            let entry = self
+                .splits
+                .entry(meta.id)
+                .or_insert_with(|| (meta.count, vec![None; meta.count as usize]));
+            if entry.0 != meta.count || meta.index >= meta.count {
+                return None;
+            }
+            entry.1[meta.index as usize] = Some(part);
+            if entry.1.iter().all(|part| part.is_some()) {
+                let (_, parts) = self.splits.remove(&meta.id)?;
+                let mut combined = BytesMut::new();
+                for part in parts.into_iter().flatten() {
+                    combined.put_slice(&part);
+                }
+                Some(combined.freeze())
+            } else {
+                None
+            }
+        }
+
+        fn batch_ids(&self, batch: &Bytes) -> Vec<u16> {
+            let framing = BatchFraming {
+                prefix_0xfe: true,
+                compressed: self.compressed,
+            };
+            let mut decoded = Vec::new();
+            if decode_batch(batch, framing, None, &mut decoded).is_err() {
+                return Vec::new();
+            }
+            decoded
+                .iter()
+                .filter_map(|raw| PacketHeader::decode(&mut Reader::new(raw)).ok().map(|h| h.id))
+                .collect()
+        }
+
+        /// Receives until `quiet_ms` elapses twice in a row (or `max` datagrams),
+        /// ACKing every datagram and returning all Bedrock packet ids observed.
+        async fn pump(&mut self, quiet_ms: u64, max: usize) -> Vec<u16> {
+            let mut ids = Vec::new();
+            let mut buf = [0u8; 2048];
+            let mut quiet_windows = 0;
+            for _ in 0..max {
+                let arrived =
+                    tokio::time::timeout(Duration::from_millis(quiet_ms), self.sock.recv_from(&mut buf))
+                        .await;
+                match arrived {
+                    Ok(Ok((len, _))) if len > 0 => {
+                        quiet_windows = 0;
+                        ids.extend(self.absorb_datagram(&buf[..len]).await);
+                    }
+                    _ => {
+                        quiet_windows += 1;
+                        if quiet_windows >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            ids
+        }
+
+        /// Like [`Self::pump`], but only returns once `needle` has been observed or the
+        /// retransmission budget is exhausted (RakNet heals burst loss via RTO).
+        async fn pump_until(&mut self, needle: u16, budget_ms: u64, max: usize) -> Vec<u16> {
+            let mut ids = Vec::new();
+            let mut buf = [0u8; 2048];
+            let started = std::time::Instant::now();
+            for _ in 0..max {
+                if ids.contains(&needle) {
+                    return ids;
+                }
+                if started.elapsed() > Duration::from_millis(budget_ms) {
+                    return ids;
+                }
+                let arrived =
+                    tokio::time::timeout(Duration::from_millis(150), self.sock.recv_from(&mut buf))
+                        .await;
+                if let Ok(Ok((len, _))) = arrived
+                    && len > 0
+                {
+                    ids.extend(self.absorb_datagram(&buf[..len]).await);
+                }
+            }
+            ids
+        }
+
+        async fn absorb_datagram(&mut self, raw: &[u8]) -> Vec<u16> {
+            let mut ids = Vec::new();
+            match raw[0] & 0xE0 {
+                raknet::DATAGRAM_ACK => {
+                    if let Ok(records) = raknet::decode_ack_nack(raw) {
+                        self.retire_and_retransmit(&records).await;
+                    }
+                }
+                raknet::DATAGRAM_NACK => {
+                    if let Ok(records) = raknet::decode_ack_nack(raw) {
+                        self.retire_and_retransmit(&records).await;
+                    }
+                }
+                raknet::DATAGRAM_VALID => {
+                    let Ok(dgram) = raknet::decode_datagram(Bytes::copy_from_slice(raw)) else {
+                        return ids;
+                    };
+                    let mut ack = BytesMut::new();
+                    raknet::encode_ack_nack(true, &[dgram.seq], &mut ack);
+                    let _ = self.sock.send_to(&ack, self.server).await;
+                    for frame in dgram.frames {
+                        let batch = match frame.split {
+                            Some(meta) => self.absorb_split(meta, frame.payload),
+                            None => Some(frame.payload),
+                        };
+                        if let Some(batch) = batch {
+                            ids.extend(self.batch_ids(&batch));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ids
+        }
+
+        async fn send_bedrock(&mut self, pkts: &[Bytes]) {
+            let mut batch = BytesMut::new();
+            encode_batch(
+                pkts,
+                BatchFraming {
+                    prefix_0xfe: true,
+                    compressed: self.compressed,
+                },
+                None,
+                &mut batch,
+            )
+            .expect("client encodes batch");
+            self.send_reliable(batch.split().freeze()).await;
+        }
+    }
+
+    fn join_jwt(name: &str, xuid: &str) -> Bytes {
+        let jwt = format!(
+            "{}.{}.sig",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"ES384"}"#),
+            URL_SAFE_NO_PAD.encode(format!(r#"{{"xid":"{xuid}","xname":"{name}"}}"#).as_bytes())
+        );
+        let env = serde_json::json!({ "Token": jwt }).to_string();
+        pkt(packet_id::LOGIN, |b| {
+            b.put_i32(crate::bedrock::PROTOCOL_VERSION);
+            let mut blob = BytesMut::new();
+            blob.put_i32_le(env.len() as i32);
+            blob.put_slice(env.as_bytes());
+            write_var_u32(b, blob.len() as u32);
+            b.put_slice(&blob);
+        })
+    }
+
+    #[tokio::test]
+    async fn two_raknet_clients_join_place_blocks_and_survive_over_the_real_stack() {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::io::stderr)
+            .with_test_writer()
+            .try_init();
+        let config = Config {
+            game_type: 1,
+            // Isolate from any `world/` directory a real session may have persisted.
+            world_dir: std::env::temp_dir().join(format!(
+                "rock_it_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            )),
+            ..Config::default()
+        };
+        let catalog = Catalog::embedded().expect("embedded asset is valid");
+        let (creative_id, block_runtime_id) = catalog
+            .creative()
+            .iter()
+            .enumerate()
+            .find_map(|(pos, entry)| {
+                (entry.item.block_runtime_id != 0)
+                    .then_some((pos as u32 + 1, entry.item.block_runtime_id as u32))
+            })
+            .expect("placeable creative entry");
+
+        let socket = crate::net::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("server bind");
+        let server_addr = socket.local_addr().expect("server addr");
+        let (to_engine_tx, to_engine_rx) = mpsc::channel(1024);
+        let (from_engine_tx, from_engine_rx) = mpsc::channel(1024);
+        let (online_tx, _online_rx) = watch::channel(0usize);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let engine_task = tokio::spawn(crate::engine::run(
+            Engine::new(config, catalog),
+            to_engine_rx,
+            from_engine_tx,
+            online_tx,
+            shutdown_rx.clone(),
+        ));
+        let udp_task = tokio::spawn(crate::net::serve(
+            socket,
+            to_engine_tx.clone(),
+            from_engine_rx,
+            shutdown_rx.clone(),
+        ));
+
+        let mut a = UdpRakClient::connect(server_addr, 0xA).await;
+        let mut b = UdpRakClient::connect(server_addr, 0xB).await;
+        let mut seen_a: Vec<u16> = Vec::new();
+        let mut seen_b: Vec<u16> = Vec::new();
+
+        for (client, seen, name, xuid) in
+            [(&mut a, &mut seen_a, "Alice", "1001"), (&mut b, &mut seen_b, "Bob", "1002")]
+        {
+            client
+                .send_bedrock(&[pkt(packet_id::REQUEST_NETWORK_SETTINGS, |b| {
+                    b.put_i32(crate::bedrock::PROTOCOL_VERSION);
+                })])
+                .await;
+            seen.extend(client.pump(250, 32).await);
+            assert!(seen.contains(&packet_id::NETWORK_SETTINGS), "settings for {name}");
+            client.compressed = true;
+
+            client.send_bedrock(&[join_jwt(name, xuid)]).await;
+            seen.extend(client.pump(250, 32).await);
+
+            client
+                .send_bedrock(&[pkt(packet_id::RESOURCE_PACK_CLIENT_RESPONSE, |b| {
+                    write_var_u32(b, PACK_COMPLETED);
+                    write_string_var_u32(b, "resourcepackstackfinished");
+                })])
+                .await;
+            seen.extend(client.pump(300, 64).await);
+            assert!(seen.contains(&packet_id::ITEM_REGISTRY), "registry for {name}");
+            assert!(seen.contains(&packet_id::CREATIVE_CONTENT), "creative for {name}");
+
+            client
+                .send_bedrock(&[pkt(packet_id::REQUEST_CHUNK_RADIUS, |b| {
+                    write_var_i32(b, 8);
+                    b.put_u8(16);
+                })])
+                .await;
+            seen.extend(client.pump(300, 4096).await);
+            seen.extend(
+                client
+                    .pump_until(packet_id::PLAY_STATUS, 4_000, 4096)
+                    .await,
+            );
+            assert!(seen.contains(&packet_id::PLAY_STATUS), "spawn status for {name}");
+            assert!(seen.contains(&packet_id::LEVEL_CHUNK), "chunks for {name}");
+        }
+
+        // The second joiner learned about the first during its own spawn flood; the
+        // first joiner learns about the second on the next quiet window.
+        seen_a.extend(a.pump_until(packet_id::ADD_PLAYER, 3_000, 512).await);
+        seen_b.extend(b.pump_until(packet_id::ADD_PLAYER, 3_000, 512).await);
+        assert!(seen_a.contains(&packet_id::ADD_PLAYER), "A sees B");
+        assert!(seen_b.contains(&packet_id::ADD_PLAYER), "B sees A");
+
+        // Full inventory + placement storm from both clients.
+        for (client, seen, x, z) in
+            [(&mut a, &mut seen_a, 1, 3), (&mut b, &mut seen_b, 21, 23)]
+        {
+            client
+                .send_bedrock(&[
+                    pkt(packet_id::SET_LOCAL_PLAYER_AS_INITIALISED, |b| {
+                        write_var_u64(b, 1);
+                    }),
+                    pkt(packet_id::INTERACT, |b| {
+                        b.put_u8(6);
+                        write_var_u64(b, 0);
+                        b.put_u8(0);
+                    }),
+                    pkt(packet_id::ITEM_STACK_REQUEST, |b| {
+                        write_var_u32(b, 1);
+                        write_var_i32(b, -1);
+                        write_var_u32(b, 2);
+                        write_var_u32(b, 12);
+                        b.put_u8(14);
+                        write_var_u32(b, creative_id);
+                        b.put_u8(1);
+                        write_var_u32(b, 0);
+                        b.put_u8(0);
+                        b.put_u8(64);
+                        b.put_u8(crate::bedrock::inventory::CONTAINER_CREATED_OUTPUT);
+                        b.put_u8(0);
+                        b.put_u8(crate::bedrock::inventory::CREATED_OUTPUT_SLOT);
+                        b.put_i32_le(-1);
+                        b.put_u8(crate::bedrock::inventory::CONTAINER_COMBINED_HOTBAR_AND_INVENTORY);
+                        b.put_u8(0);
+                        b.put_u8(0);
+                        b.put_i32_le(0);
+                        write_var_u32(b, 0);
+                        b.put_i32_le(0);
+                    }),
+                ])
+                .await;
+            seen.extend(client.pump(250, 32).await);
+            assert!(seen.contains(&packet_id::CONTAINER_OPEN), "container open");
+            assert!(seen.contains(&packet_id::ITEM_STACK_RESPONSE), "stack response");
+
+            client.send_bedrock(&[use_item_place(x, 2, z, block_runtime_id)]).await;
+            seen.extend(
+                client
+                    .pump_until(packet_id::UPDATE_BLOCK, 3_000, 512)
+                    .await,
+            );
+            assert!(seen.contains(&packet_id::UPDATE_BLOCK), "placement visible");
+        }
+
+        let _ = shutdown_tx.send(true);
+        let (engine_result, udp_result) = tokio::join!(engine_task, udp_task);
+        assert!(engine_result.is_ok(), "engine task must not panic");
+        assert!(udp_result.is_ok(), "udp task must not panic");
     }
 
     #[test]
