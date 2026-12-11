@@ -27,8 +27,8 @@ pub fn encode_player_list_add(players: &[&PlayerSnapshot], dst: &mut BytesMut) {
     PacketHeader::new(packet_id::PLAYER_LIST).encode(dst);
     write_var_u32(dst, players.len() as u32);
     for p in players {
-        write_var_u32(dst, 1); // Add variant
-        dst.put_u8(1);
+        write_var_u32(dst, 1); // outer variant: Add
+        dst.put_u8(0); // legacy type: PlayerListActionAdd
         write_bedrock_uuid(dst, p.uuid);
         write_var_i64(dst, p.entity_id);
         write_string_var_u32(dst, &p.name);
@@ -50,8 +50,8 @@ pub fn encode_player_list_remove(uuids: &[[u8; 16]], dst: &mut BytesMut) {
     PacketHeader::new(packet_id::PLAYER_LIST).encode(dst);
     write_var_u32(dst, uuids.len() as u32);
     for uuid in uuids {
-        write_var_u32(dst, 0); // Remove variant
-        dst.put_u8(0);
+        write_var_u32(dst, 0); // outer variant: Remove
+        dst.put_u8(1); // legacy type: PlayerListActionRemove
         write_bedrock_uuid(dst, *uuid);
     }
 }
@@ -213,6 +213,39 @@ fn write_humanoid_skin(name: &str, dst: &mut BytesMut) {
 mod tests {
     use super::*;
     use crate::wire::Reader;
+
+    #[test]
+    fn player_list_legacy_inner_type_matches_action() {
+        // Bedrock PlayerList checks this byte; it is 0 for Add, 1 for Remove
+        // (PlayerListActionAdd / PlayerListActionRemove), matching the outer variant.
+        let snap = PlayerSnapshot {
+            entity_id: 1,
+            uuid: [0; 16],
+            name: "p".into(),
+            xuid: String::new(),
+            playfab_id: String::new(),
+            gamemode: 0,
+            position: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            flying: false,
+        };
+        let mut buf = BytesMut::new();
+        encode_player_list_add(&[&snap], &mut buf);
+        let mut r = Reader::new(&buf);
+        assert_eq!(PacketHeader::decode(&mut r).expect("hdr").id, packet_id::PLAYER_LIST);
+        assert_eq!(r.read_var_u32().expect("count"), 1);
+        assert_eq!(r.read_var_u32().expect("outer add"), 1);
+        assert_eq!(r.read_u8().expect("inner add"), 0);
+
+        let mut buf = BytesMut::new();
+        encode_player_list_remove(&[[0; 16]], &mut buf);
+        let mut r = Reader::new(&buf);
+        assert_eq!(PacketHeader::decode(&mut r).expect("hdr").id, packet_id::PLAYER_LIST);
+        assert_eq!(r.read_var_u32().expect("count"), 1);
+        assert_eq!(r.read_var_u32().expect("outer remove"), 0);
+        assert_eq!(r.read_u8().expect("inner remove"), 1);
+    }
 
     #[test]
     fn move_player_adds_eye_height_and_block_events_encode_cleanly() {

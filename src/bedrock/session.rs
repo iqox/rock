@@ -7,7 +7,7 @@ use crate::bedrock::batch::{decode_batch, encode_batch};
 use crate::bedrock::catalog::Catalog;
 use crate::bedrock::cipher::{ServerHandshake, SessionCipher};
 use crate::bedrock::inventory::{Inventory, StackRequestEntry, group_by_container};
-use crate::bedrock::multiplayer::PlayerSnapshot;
+use crate::bedrock::multiplayer::{PlayerSnapshot, encode_player_list_add};
 use crate::bedrock::packet::{
     self, ClientPacket, INTERACT_OPEN_INVENTORY, INPUT_FLAG_START_FLYING, INPUT_FLAG_STOP_FLYING,
     PACK_ALL_DOWNLOADED, PACK_COMPLETED, PACK_REFUSED, PACK_SEND_PACKS, PLAY_STATUS_LOGIN_SUCCESS,
@@ -150,6 +150,21 @@ impl BedrockSession {
             pitch: p.pitch,
             flying: p.flying,
         })
+    }
+
+    fn spawn_snapshot(&self, identity: &PlayerIdentity) -> PlayerSnapshot {
+        PlayerSnapshot {
+            entity_id: self.entity_id,
+            uuid: identity.uuid,
+            name: identity.display_name.clone(),
+            xuid: identity.xuid.clone(),
+            playfab_id: identity.playfab_id.clone(),
+            gamemode: self.gamemode,
+            position: DEFAULT_SPAWN_POS,
+            yaw: 0.0,
+            pitch: 0.0,
+            flying: false,
+        }
     }
 
     pub fn feed_batch(&mut self, raw: &[u8], world: &mut World, out: &mut Vec<SessionAction>) {
@@ -305,18 +320,7 @@ impl BedrockSession {
                 let spawn = self.pkt_scratch.split().freeze();
                 self.emit_packets(&[spawn], out);
 
-                let snapshot = PlayerSnapshot {
-                    entity_id: self.entity_id,
-                    uuid: taken.identity.uuid,
-                    name: taken.identity.display_name.clone(),
-                    xuid: taken.identity.xuid.clone(),
-                    playfab_id: taken.identity.playfab_id.clone(),
-                    gamemode: self.gamemode,
-                    position: DEFAULT_SPAWN_POS,
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    flying: false,
-                };
+                let snapshot = self.spawn_snapshot(&taken.identity);
                 self.phase = SessionPhase::Playing(Playing {
                     identity: taken.identity,
                     position: DEFAULT_SPAWN_POS,
@@ -685,6 +689,12 @@ impl BedrockSession {
         packet::encode_abilities(self.entity_id, self.gamemode, false, &mut self.pkt_scratch);
         pkts.push(self.pkt_scratch.split().freeze());
 
+        // The client tracks itself in the player list and only accepts entries
+        // for other players once its own entry is present.
+        let self_entry = self.spawn_snapshot(identity);
+        encode_player_list_add(&[&self_entry], &mut self.pkt_scratch);
+        pkts.push(self.pkt_scratch.split().freeze());
+
         self.emit_packets(&pkts, out);
     }
 
@@ -813,6 +823,41 @@ mod tests {
         actions.clear();
         encode_batch(&[done_packs], client_framing_post, None, &mut batch_buf).expect("enc");
         session.feed_batch(&batch_buf, &mut world, &mut actions);
+
+        let expected_uuid = crate::bedrock::auth::derive_uuid_from_xuid("12345");
+        let mut spawn_packets = Vec::new();
+        for act in &actions {
+            if let SessionAction::SendBatch(raw) = act {
+                decode_batch(raw, client_framing_post, None, &mut spawn_packets).expect("dec");
+            }
+        }
+        let self_entry = spawn_packets.iter().find_map(|p| {
+            let mut r = crate::wire::Reader::new(p.as_ref());
+            let hdr = PacketHeader::decode(&mut r).expect("hdr");
+            (hdr.id == packet_id::PLAYER_LIST).then(|| {
+                assert_eq!(r.read_var_u32().expect("count"), 1);
+                assert_eq!(r.read_var_u32().expect("variant"), 1);
+                let legacy_type = r.read_u8().expect("list type");
+                assert_eq!(legacy_type, 0); // PlayerListActionAdd legacy type
+                let wire = r.take(16).expect("uuid");
+                let mut uuid = [0u8; 16];
+                for i in 0..8 {
+                    uuid[7 - i] = wire[i];
+                    uuid[15 - i] = wire[8 + i];
+                }
+                let raw_id = r.read_var_u64().expect("entity id");
+                let entity_id = ((raw_id >> 1) as i64) ^ -((raw_id & 1) as i64);
+                (
+                    uuid,
+                    entity_id,
+                    r.read_string_var_u32(16).expect("name").to_owned(),
+                )
+            })
+        });
+        let (uuid, entity_id, name) = self_entry.expect("own PlayerList entry is sent during spawn");
+        assert_eq!(uuid, expected_uuid);
+        assert_eq!(entity_id, 1);
+        assert_eq!(name, "Steve");
 
         let rcr1 = make_client_pkt(packet_id::REQUEST_CHUNK_RADIUS, |b| {
             write_var_i32(b, 2);
